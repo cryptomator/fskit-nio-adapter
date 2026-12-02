@@ -6,10 +6,12 @@ import org.cryptomator.cryptolib.api.Masterkey;
 import org.cryptomator.cryptolib.api.MasterkeyLoader;
 import org.cryptomator.frontend.fskit.BridgeSession;
 import org.cryptomator.frontend.fskit.fs.FileSystemOperations;
+import org.cryptomator.frontend.fskit.fs.HookedOperations;
 import org.cryptomator.integrations.mount.Mount;
 import org.cryptomator.integrations.mount.MountFailedException;
 import org.cryptomator.integrations.mount.UnmountFailedException;
 import org.jetbrains.annotations.Nullable;
+import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -17,6 +19,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.URI;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.Files;
@@ -24,11 +27,12 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Mounts and unmounts directories and throwaway vaults on command, see {@code fskit/scripts/smoke-test.sh}.
  * <p>
- * Reads one command per line from standard input, its fields separated by tabs, and answers each with one log line whose message starts with {@code REPLY}. A mount whose command ends with the field {@code nosource} serves its volume without reporting changes made outside it. The replies are logged, so that they share one ordered stream with the log lines of the sessions.
+ * Reads one command per line from standard input, its fields separated by tabs, and answers each with one log line whose message starts with {@code REPLY}. A mount whose command ends with the field {@code nosource} serves its volume without reporting changes made outside it. One whose command ends with {@code failclose} does so as well, and fails the close of the first channel it opens on a file whose name starts with {@code failclose}, after closing the channel. The replies are logged, so that they share one ordered stream with the log lines of the sessions.
  * <p>
  * Once a mount has terminated, for whatever reason, a log line whose message starts with {@code TERMINATED} says so. That line answers no command.
  */
@@ -52,6 +56,7 @@ public class SmokeMountMain {
 	// smoke-test.sh runs with the native library, which reports changes made outside a volume. Outside an app, its extension check answers NOT_IN_APP.
 	private final FSKitMountProvider provider = new FSKitMountProvider(ProcessBuilder::start, FSKitMountProvider::createSession, NativeExtensionCheck.SHARED, NO_MOUNTER);
 	private final FSKitMountProvider providerWithoutSource = new FSKitMountProvider(ProcessBuilder::start, (root, readOnly) -> new BridgeSession(new FileSystemOperations(root, readOnly), FSKitMountProvider.SESSION_CLOSE_TIMEOUT), NativeExtensionCheck.SHARED, NO_MOUNTER);
+	private final FSKitMountProvider providerFailingClose = new FSKitMountProvider(ProcessBuilder::start, (root, readOnly) -> new BridgeSession(failingClose(root, readOnly), FSKitMountProvider.SESSION_CLOSE_TIMEOUT), NativeExtensionCheck.SHARED, NO_MOUNTER);
 	private final Map<String, Mounted> mounted = new LinkedHashMap<>();
 
 	/**
@@ -85,8 +90,9 @@ public class SmokeMountMain {
 	private void handle(String command) {
 		String[] fields = command.split("\t", -1);
 		String id = fields.length > 1 ? fields[1] : "-";
-		if (fields[0].equals("mount") && (fields.length == 6 || fields.length == 7 && fields[6].equals("nosource")) && Set.of("plain", "vault").contains(fields[2]) && Set.of("rw", "ro").contains(fields[3]) && !mounted.containsKey(id)) {
-			mount(fields.length == 6 ? provider : providerWithoutSource, id, fields[2].equals("vault"), fields[3].equals("ro"), fields[4], fields[5]);
+		if (fields[0].equals("mount") && (fields.length == 6 || fields.length == 7 && Set.of("nosource", "failclose").contains(fields[6])) && Set.of("plain", "vault").contains(fields[2]) && Set.of("rw", "ro").contains(fields[3]) && !mounted.containsKey(id)) {
+			FSKitMountProvider chosen = fields.length == 6 ? provider : fields[6].equals("nosource") ? providerWithoutSource : providerFailingClose;
+			mount(chosen, id, fields[2].equals("vault"), fields[3].equals("ro"), fields[4], fields[5]);
 		} else if (fields[0].equals("unmount") && fields.length == 2 && mounted.containsKey(id)) {
 			unmount(id, false);
 		} else if (fields[0].equals("unmount-forced") && fields.length == 2 && mounted.containsKey(id)) {
@@ -116,6 +122,33 @@ public class SmokeMountMain {
 		} catch (MountFailedException | IOException | RuntimeException e) {
 			reply("MOUNT_FAILED", id, e.toString());
 		}
+	}
+
+	/**
+	 * @return Operations that fail the close of the first channel they open on a file whose name starts with {@code failclose}, after closing the channel
+	 */
+	private static FileSystemOperations failingClose(Path root, boolean readOnly) throws IOException {
+		HookedOperations operations = new HookedOperations(root, readOnly);
+		ThreadLocal<Path> opening = new ThreadLocal<>();
+		AtomicBoolean failed = new AtomicBoolean();
+		operations.beforeOpeningChannel = opening::set;
+		operations.channelWrapper = channel -> {
+			Path fileName = opening.get().getFileName();
+			if (fileName == null || !fileName.toString().startsWith("failclose") || !failed.compareAndSet(false, true)) {
+				return channel;
+			}
+			FileChannel failing = HookedOperations.hooked(channel, Map.of());
+			try {
+				Mockito.doAnswer(_ -> {
+					channel.close();
+					throw new IOException("Closing failed, as the smoke test arranged");
+				}).when(failing).close();
+			} catch (IOException e) {
+				throw new IllegalStateException(e);
+			}
+			return failing;
+		};
+		return operations;
 	}
 
 	/**

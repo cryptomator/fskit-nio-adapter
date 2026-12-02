@@ -70,7 +70,7 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 
 	/// Runs an operation under a ticket of the ledger and maps what it throws to the error FSKit expects. Then starts the revokes and invalidations that are due.
 	///
-	/// - Parameter item: The item the operation is for. If the server no longer finds it, its revoke or invalidation is due.
+	/// - Parameter item: The item the operation is for, whose revoke or invalidation a failure for it can make due.
 	private func serve<Result>(for item: FSItem? = nil, _ operation: () async throws -> Result) async throws -> Result {
 		let ticket = begin()
 		defer {
@@ -84,10 +84,10 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 		}
 	}
 
-	/// Maps what an operation threw to the error FSKit expects. If the server no longer finds the item the operation was for, its revoke or invalidation is due.
+	/// Maps what an operation threw to the error FSKit expects. If the server no longer finds the item the operation was for, or refuses it as stale, its revoke or invalidation is due.
 	private func failure(_ error: any Error, for item: BridgeItem?) -> any Error {
-		if let item, (error as? StatusError)?.status == ENOENT {
-			state.withLockUnchecked { $0.validity.missing(item.nodeId) }
+		if let item, let status = (error as? StatusError)?.status, status == ENOENT || status == ESTALE {
+			state.withLockUnchecked { $0.validity.stale(item.nodeId) }
 		}
 		return fsError(error)
 	}
@@ -781,7 +781,12 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 			return
 		}
 		_ = try? await serve {
-			try await closeChannel(of: item)
+			do {
+				try await closeChannel(of: item)
+			} catch {
+				// after a failed close the server can refuse to open the file for writing again until the item is forgotten, which a revoke makes FSKit do
+				state.withLockUnchecked { $0.validity.stale(item.nodeId) }
+			}
 		}
 	}
 

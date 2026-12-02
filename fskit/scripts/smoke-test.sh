@@ -18,7 +18,7 @@
 # Scenarios:
 #   basics io listing modes renames names links unreadable-directory
 #   open-unlinked backend-failure parallel two-mounts occupied external-unmount
-#   busy-unmount read-only outside vault
+#   busy-unmount read-only outside conflict failclose vault
 #   access, which joins them only where SMOKE_OTHER_ACCOUNT is set
 #
 # Environment:
@@ -40,7 +40,7 @@ REPO_ROOT="${FSKIT_DIR:h}"
 INSTALLED_APPEX=/Applications/FSKitNioHost.app/Contents/Extensions/FSKitNioExtension.appex
 # relative to the appex
 EXTENSION_EXECUTABLE=Contents/MacOS/FSKitNioExtension
-SCENARIOS=(basics io listing modes renames names links unreadable-directory open-unlinked backend-failure parallel two-mounts occupied external-unmount busy-unmount read-only outside vault)
+SCENARIOS=(basics io listing modes renames names links unreadable-directory open-unlinked backend-failure parallel two-mounts occupied external-unmount busy-unmount read-only outside conflict failclose vault)
 # access needs a second account and joins the others only where SMOKE_OTHER_ACCOUNT names one
 OPT_IN_SCENARIOS=(access)
 # macOS drops the names it cached in a directory on request from 27.2.1 on
@@ -111,7 +111,7 @@ integer LOG_CURSOR=0
 integer WINDOW_START=0
 # pairs of offsets between which the script unmounted one volume
 typeset -a WINDOWS
-# part of a log line the current scenario expects: a warning or an error, and a failure the fs package reports. The scan accepts such a line and reports the scenario if there is none.
+# parts of log lines the current scenario expects, separated by "|": a warning or an error, and a failure the fs package reports. The scan accepts a line that holds one of them and reports the scenario if any of them appears in no line.
 EXPECTED_WARNING=""
 EXPECTED_FAILURE=""
 typeset -a BACKGROUND_PIDS
@@ -340,7 +340,7 @@ require_installed_extension() {
 	fi
 }
 
-# mount_volume <id> <plain|vault> <rw|ro> <backing directory> <mount point> [nosource]: fails, having recorded the failure, unless the mount table confirms the volume. With nosource, the volume's server has no source of changes made outside it. After a failure, nothing may be written to the mount point.
+# mount_volume <id> <plain|vault> <rw|ro> <backing directory> <mount point> [nosource|failclose]: fails, having recorded the failure, unless the mount table confirms the volume. With nosource, the volume's server has no source of changes made outside it. With failclose it has none either, and fails the close of the first channel it opens on a file whose name starts with failclose, after closing the channel. After a failure, nothing may be written to the mount point.
 mount_volume() {
 	local id="$1" mount_point="$5" source
 	local -a pids_before
@@ -417,17 +417,23 @@ unmount_volume() {
 scan_log() {
 	local problems
 	problems="$(tail -c +$(( LOG_CURSOR + 1 )) "$PROGRAM_LOG" | EXPECTED_WARNING="$EXPECTED_WARNING" EXPECTED_FAILURE="$EXPECTED_FAILURE" LC_ALL=C awk -v offset="$LOG_CURSOR" -v to="$1" -v windows="$WINDOWS" '
-		# declared(<variable>): whether the line holds the text a scenario declared in that variable
-		function declared(name) {
-			if (ENVIRON[name] == "" || !index($0, ENVIRON[name])) {
-				return 0
+		# declared(<variable>): whether the line holds one of the texts, separated by "|", that a scenario declared in that variable
+		function declared(name,    texts, count, i) {
+			count = ENVIRON[name] == "" ? 0 : split(ENVIRON[name], texts, "|")
+			for (i = 1; i <= count; i++) {
+				if (index($0, texts[i])) {
+					seen[name, texts[i]]++
+					return 1
+				}
 			}
-			seen[name]++
-			return 1
+			return 0
 		}
-		function missing(name, kind) {
-			if (ENVIRON[name] != "" && !seen[name]) {
-				print "the expected " kind " is missing: " ENVIRON[name]
+		function missing(name, kind,    texts, count, i) {
+			count = ENVIRON[name] == "" ? 0 : split(ENVIRON[name], texts, "|")
+			for (i = 1; i <= count; i++) {
+				if (!seen[name, texts[i]]) {
+					print "the expected " kind " is missing: " texts[i]
+				}
 			}
 		}
 		BEGIN { count = split(windows, bounds, " ") }
@@ -449,7 +455,7 @@ scan_log() {
 				print "a second session ended during one unmount: " $0
 			}
 		}
-		# a clean scan must contain one session end per unmount, and the warning and the failure a scenario declared. Over a run of all scenarios, that shows that the three rules still match the log.
+		# a clean scan must contain one session end per unmount, and every warning and failure a scenario declared. Over a run of all scenarios, that shows that the three rules still match the log.
 		END {
 			for (i = 1; i < count; i += 2) {
 				if (!ended[i]) {
@@ -520,6 +526,27 @@ echo_to() {
 
 append_to() {
 	echo "$1" >> "$2"
+}
+
+# forgotten_within <node id> <log offset> <seconds> [alone]: the program's log shows a FORGET of the node after the offset within that time. With alone, no request of the node may have been answered with ESTALE or ENOENT before it, since either makes the extension revoke the item as well. The offset keeps out earlier sessions, whose node ids repeat.
+forgotten_within() {
+	local seen attempt
+	for attempt in {1..$(( $3 * 10 ))}; do
+		seen="$(tail -c +$(( $2 + 1 )) "$PROGRAM_LOG" | LC_ALL=C awk -v node="[nodeId=$1," -v alone="${4:-}" '
+			!index($0, "BridgeSession - ") || !index($0, node) { next }
+			index($0, "ForgetRequest" node) { print "forgotten"; exit }
+			alone != "" && /-> Failure\[status=(2|70)\]/ { print "refused before the forget: " $0; exit }
+		')" || return 1
+		if [[ "$seen" == forgotten ]]; then
+			return 0
+		elif [[ -n "$seen" ]]; then
+			print -r -- "$seen"
+			return 1
+		fi
+		sleep 0.1
+	done
+	print -r -- "no FORGET of node $1 within $3 s"
+	return 1
 }
 
 # open_only <read|append> <file>: opens the file and closes it without reading or writing. Fails with the open's error.
@@ -1567,6 +1594,59 @@ outside_rounds() {
 	sleep 0.5
 	check_fails "$kind: stat then finds no file" "No such file or directory" stat "$MNT/removed.txt"
 	unmount_volume "$SCENARIO-$kind-nosource" "$MNT"
+}
+
+# a writer's close that the vault refuses, since the file's ciphertext was changed in place with another header: the volume drops the file, so that it can be opened for writing again at once
+conflict() {
+	local sig="$SCENARIO_DIR/sig" node
+	integer holder attempt offset
+	BACKING="$SCENARIO_DIR/vault"
+	mkdir -p "$BACKING" "$sig"
+	prepare_vault_versions conflict other || return 0
+	# without a source of changes, only the failed close makes the extension revoke the file. macOS sends the refused write again once the file is revoked, and the server refuses it.
+	mount_volume "$SCENARIO" vault rw "$BACKING" "$MNT" nosource || return 0
+	holder_write "$MNT/conflict.txt" "$sig"
+	holder=$!
+	await_file "$sig/written" || return 0
+	node="$(node_of conflict.txt Lookup)"
+	offset=$(wc -c < "$PROGRAM_LOG")
+	# the ciphertext of another file, which has a header of its own
+	cat "$SCENARIO_DIR/other.txt.v1" > "$(cat "$SCENARIO_DIR/conflict.txt.ciphertext")"
+	# cryptofs warns as it refuses to save, and the server answers the write-back and the close with EIO
+	EXPECTED_WARNING="Refusing to save"
+	EXPECTED_FAILURE="WRITE returns EIO.|CLOSE returns EIO."
+	: > "$sig/go3"
+	# the writer ends without creating writer-closed, since its close fails
+	for attempt in {1..100}; do
+		kill -0 $holder 2> /dev/null || break
+		sleep 0.1
+	done
+	stop_background $holder
+	check "a writer's close that the vault refuses fails" grep -q "close: Input/output error" "$sig/writer.out"
+	check "the volume then forgets the file" forgotten_within "$node" $offset 2
+	check "the file is then opened for writing at once" append_to appended "$MNT/conflict.txt"
+	check "and holds the version written outside and what was appended" content_is "$MNT/conflict.txt" "version oneappended"
+	unmount_volume "$SCENARIO" "$MNT"
+}
+
+# a writable channel whose close fails, although nothing was written through it: the volume drops the file, so that it can be opened for writing again at once
+failclose() {
+	local node
+	integer offset
+	BACKING="$SCENARIO_DIR/plain"
+	mkdir -p "$BACKING"
+	print -n "content" > "$BACKING/failclose.txt"
+	# the server fails the close of the first channel it opens on the file. Without a source of changes, and with nothing written that macOS could send again for the server to refuse, only the failed close makes the extension revoke the file.
+	mount_volume "$SCENARIO" plain rw "$BACKING" "$MNT" failclose || return 0
+	check "the file is looked up" stat "$MNT/failclose.txt"
+	node="$(node_of failclose.txt Lookup)"
+	offset=$(wc -c < "$PROGRAM_LOG")
+	EXPECTED_FAILURE="CLOSE returns EIO."
+	check "a file whose close fails is opened for writing and closed" open_only append "$MNT/failclose.txt"
+	check "the volume then forgets the file, with no request of it refused before" forgotten_within "$node" $offset 2 alone
+	check "the file is then opened for writing at once" append_to appended "$MNT/failclose.txt"
+	check "and holds its content and what was appended" content_is "$MNT/failclose.txt" "contentappended"
+	unmount_volume "$SCENARIO" "$MNT"
 }
 
 # change_outside <plain|vault> <name> [replace]: replaces the content of a file with "version one", or creates the file with it. In a plain directory it writes in place, or through a rename with replace. In a vault it renames the ciphertext of that version, which prepare_vault_versions kept, into place.

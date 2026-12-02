@@ -399,6 +399,7 @@ public class FileSystemOperations implements Closeable {
 		Node node = hold(storedPathOrElse(entry), type, directory);
 		try (var _ = lockDataForWriting(node)) {
 			closeLeftoverChannel(node);
+			node.writeLost = false;
 			if (channel != null) {
 				nodes.setChannel(node, channel, Messages.MODE_READ | Messages.MODE_WRITE, null);
 			}
@@ -417,9 +418,22 @@ public class FileSystemOperations implements Closeable {
 		}
 	}
 
-	private void closeQuietly(Node node, Exception failure) {
+	/**
+	 * Closes the node's channel. Also when that close fails, a node sampled while the channel was open is sampled again.
+	 */
+	private void closeChannel(Node node) throws IOException {
 		try {
 			nodes.closeChannel(node);
+		} finally {
+			if (changes != null) {
+				changes.channelClosed(node);
+			}
+		}
+	}
+
+	private void closeQuietly(Node node, Exception failure) {
+		try {
+			closeChannel(node);
 		} catch (IOException | RuntimeException e) {
 			failure.addSuppressed(e);
 		}
@@ -428,7 +442,7 @@ public class FileSystemOperations implements Closeable {
 	// a node still mapped at the path of a new entry stands for one that was deleted outside the volume, and its channel would otherwise be dropped unclosed
 	private void closeLeftoverChannel(Node node) {
 		try {
-			nodes.closeChannel(node);
+			closeChannel(node);
 		} catch (IOException | RuntimeException e) {
 			FailureLog.warn(LOG, "Unable to close the channel of an entry that was deleted outside the volume.", e);
 		}
@@ -580,9 +594,10 @@ public class FileSystemOperations implements Closeable {
 	private CloseResponse close(CloseRequest request) throws IOException {
 		return onNode(request.nodeId(), true, node -> {
 			if ((request.keptModes() & (Messages.MODE_READ | Messages.MODE_WRITE)) == 0) {
-				nodes.closeChannel(node);
-				if (changes != null) {
-					changes.channelClosed(node);
+				closeChannel(node);
+				if (node.writeLost) {
+					// writes stay refused until FSKit forgets the item, which only a revoke brings about, so every close of a node that lost writes fails and the extension revokes the item
+					throw new StatusException(Errno.ESTALE);
 				}
 			}
 			return new CloseResponse(freeSpace());
@@ -1100,9 +1115,18 @@ public class FileSystemOperations implements Closeable {
 			Object fileKey = node.fileKey == null && needsFileKey(widened) ? fileKeyOrNull(node) : node.fileKey;
 			FileChannel opened = openByPath(node, widened);
 			FileChannel previous = node.channel;
+			int previousModes = node.modes;
 			nodes.setChannel(node, opened, widened, fileKey);
 			if (previous != null) {
-				previous.close();
+				try {
+					NodeTable.close(node, previous, previousModes);
+				} catch (IOException | RuntimeException e) {
+					if (node.writeLost) {
+						// otherwise the wider channel would take the kernel's retry of the writes the previous one lost
+						closeQuietly(node, e);
+					}
+					throw e;
+				}
 			}
 		}
 		return node.channel;
@@ -1120,14 +1144,17 @@ public class FileSystemOperations implements Closeable {
 	/**
 	 * Opens the node's file by its path. While the node has the key of its channel's file, the path must still name that file, before and after the open: a sync client may have replaced it through a rename, and an open by path would reach the replacement. A path that names another file only in between goes unnoticed, since the file an opened channel is on cannot be read from the channel.
 	 *
-	 * @throws StatusException With {@code ESTALE} if the path names another file than the node's channel was opened on
+	 * @throws StatusException With {@code ESTALE} if the path names another file than the node's channel was opened on, or if the modes include writing and the node {@link Node#writeLost lost writes}
 	 */
 	private FileChannel openByPath(Node node, int modes) throws IOException {
+		if (node.writeLost && (modes & Messages.MODE_WRITE) != 0) {
+			throw new StatusException(Errno.ESTALE);
+		}
 		Object expected = node.fileKey;
 		if (expected == null) {
 			return openChannel(node.path, openOptions(modes));
 		}
-		// before the open as well: on a vault with cryptofs before 2.12.1, closing a writable channel opened on the replacement sets its modification time and can write the open file's pending data into it. From 2.12.1 on, that close still sets the replacement's access time, and its modification time to the one the channel read when it opened.
+		// before the open as well: closing a writable channel opened on the replacement can change it. On a vault, cryptofs sets its access time, and before 2.13.0 its modification time. Before 2.12.1 it can also write the open file's pending data into it.
 		assertSameFile(node.path, expected);
 		FileChannel opened = openChannel(node.path, openOptions(modes));
 		try {

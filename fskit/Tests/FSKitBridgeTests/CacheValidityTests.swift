@@ -308,7 +308,7 @@ struct CacheValidityTests {
 		let item = Item()
 		var validity = Self.tracking(item)
 
-		validity.missing(Self.file)
+		validity.stale(Self.file)
 
 		#expect(Self.claimFirst(&validity) === item)
 	}
@@ -350,7 +350,7 @@ struct CacheValidityTests {
 
 		validity.revokeEnded(item, nodeId: Self.file, success: true)
 		validity.compare(Self.record(size: 20, generation: 12), .locked)
-		validity.missing(Self.file)
+		validity.stale(Self.file)
 
 		#expect(!Self.due(&validity))
 		#expect(Self.admit(&validity, item) == .refuse)
@@ -559,7 +559,7 @@ struct CacheValidityTests {
 		let item = Item()
 		var validity = Self.trackingDirectory(item)
 
-		validity.missing(Self.file)
+		validity.stale(Self.file)
 
 		#expect(Self.claimed(&validity, item) == [.invalidate])
 	}
@@ -571,7 +571,7 @@ struct CacheValidityTests {
 		_ = validity.claimDue()
 		validity.invalidationEnded(item, nodeId: Self.file, success: true)
 
-		validity.missing(Self.file)
+		validity.stale(Self.file)
 
 		#expect(Self.claimed(&validity, item) == [.invalidate])
 	}

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 * A file that another process, such as a sync client, changes in the mounted `Path` shows its new size and content within about a second, where it kept its old ones as long as macOS remembered the file. Writing to such a file after the change no longer puts its old content back. An entry that such a process creates or removes in a folder shows up or disappears as well. See `KNOWN_LIMITATIONS.md` for what remains
 * A file that a sync client replaces while a process has it open for reading is no longer changed or damaged when another process writes to it or truncates it. Such a write fails with "Stale NFS file handle" until the file is closed. The process that has it open keeps reading the version it opened, where it could read parts of the new version, or get "Input/output error" in a vault. See `KNOWN_LIMITATIONS.md` for what remains
+* When a vault refuses to save what a process wrote to a file, because a sync client changed the file in place while the process had it open, macOS no longer gets that write into the new version by sending it again. The process's close reports "Input/output error", and the new version stays as it is. See `KNOWN_LIMITATIONS.md` for what remains
 
 
 ## [0.5.1](https://github.com/cryptomator/fskit-nio-adapter/releases/tag/0.5.1) - 2026-11-10

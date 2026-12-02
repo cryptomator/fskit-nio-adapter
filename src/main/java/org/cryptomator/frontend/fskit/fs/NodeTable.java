@@ -97,7 +97,7 @@ final class NodeTable {
 			return;
 		}
 		try {
-			closing.close();
+			close(node, closing, node.modes);
 		} finally {
 			synchronized (this) {
 				node.channel = null;
@@ -105,6 +105,20 @@ final class NodeTable {
 				node.fileKey = null;
 				nodesWithChannel.remove(node);
 			}
+		}
+	}
+
+	/**
+	 * Closes a channel of the node. If the channel was opened for writing and its close fails, the node has {@link Node#writeLost lost writes}.
+	 */
+	static void close(Node node, FileChannel channel, int modes) throws IOException {
+		try {
+			channel.close();
+		} catch (IOException | RuntimeException e) {
+			if ((modes & Messages.MODE_WRITE) != 0) {
+				node.writeLost = true;
+			}
+			throw e;
 		}
 	}
 

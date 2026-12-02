@@ -1,4 +1,4 @@
-/// Decides when FSKit's cache of a file or directory is stale, because something else changed it in the backing store, and who drops that cache.
+/// Decides when FSKit's cache of a file or directory is stale, because something else changed it in the backing store or the server refuses the item until FSKit forgets it, and who drops that cache.
 ///
 /// It keeps, for each file and directory item handed out, a baseline of what FSKit's cache provably holds. It starts as the record FSKit was handed with the item, the newest one at the time of the reply that handed it out, and moves by the fields that the volume's own changes set. Every other record of the item is compared with it. A difference in type, mode, size or modification time makes the item's action due: a revoke for a file, an invalidation of the names cached in it for a directory. The access time is left out, since reading changes it.
 ///
@@ -188,8 +188,8 @@ public struct CacheValidity<Item: AnyObject> {
 		entry.sampled = []
 	}
 
-	/// Notes that the server no longer finds a tracked item.
-	public mutating func missing(_ nodeId: UInt64) {
+	/// Notes that FSKit has to drop what it cached of a tracked item, because the server no longer finds it, serves another file under it, or refuses it until FSKit forgets it. Its revoke or invalidation becomes due, unless a revoke of it runs or ran.
+	public mutating func stale(_ nodeId: UInt64) {
 		guard let entry = entries[nodeId], entry.claim == .none else {
 			return
 		}

@@ -1642,6 +1642,91 @@ public class FileSystemOperationsTest {
 		}
 
 		@Test
+		@DisplayName("a file whose ciphertext was changed in place to another header while it was open refuses a write again after the vault refused its write and its close, which leaves the new ciphertext as it is")
+		public void testWriteAfterCloseRefusedByChangeInPlace() throws IOException {
+			Path versionOne = writeVersions();
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			read(file, 0, 100);
+			Path ciphertext = ciphertext("file.txt");
+			Files.write(ciphertext, Files.readAllBytes(versionOne));
+
+			// the kernel writes back its cached page, and cryptofs refuses that write and the close that follows
+			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("again".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.EIO, new CloseRequest(file, 0));
+			// the kernel writes the page again, which a channel opened anew by path would save over the change
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("again".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertArrayEquals(Files.readAllBytes(versionOne), Files.readAllBytes(ciphertext));
+			assertRefusedByVault(2);
+		}
+
+		@Test
+		@DisplayName("a file open for writing alone whose ciphertext was changed in place to another header refuses a write again after the vault refused to close the channel a read widened, which leaves the new ciphertext as it is")
+		public void testWriteAfterWidenRefusedByChangeInPlace() throws IOException {
+			Path versionOne = writeVersions();
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "written");
+			Path ciphertext = ciphertext("file.txt");
+			Files.write(ciphertext, Files.readAllBytes(versionOne));
+
+			// the read widens the channel, and cryptofs refuses to save the written data over the change when the narrower channel closes
+			assertStatus(Errno.EIO, new ReadRequest(file, 0, 4));
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("again".getBytes(StandardCharsets.UTF_8))));
+			// so that the extension revokes the item, which ends the refusal
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+
+			Assertions.assertArrayEquals(Files.readAllBytes(versionOne), Files.readAllBytes(ciphertext));
+			assertRefusedByVault(1);
+		}
+
+		@Test
+		@DisplayName("a file whose ciphertext was changed in place while it was open, and whose close the vault refused, is reported again on its own")
+		public void testChangedCiphertextOfFileWhoseCloseFailed() throws Exception {
+			SignaledSource source = serveWithSource();
+			Path versionOne = writeVersions();
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			read(file, 0, 100);
+			Files.write(ciphertext("file.txt"), Files.readAllBytes(versionOne));
+			changes(source, true);
+			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("again".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.EIO, new CloseRequest(file, 0));
+
+			ChangesResponse afterClose = changes(source, false);
+			Assertions.assertEquals(List.of(file), afterClose.attributes().stream().map(Attributes::nodeId).toList());
+			assertRefusedByVault(2);
+		}
+
+		@Test
+		@DisplayName("a file whose ciphertext was changed in place while it was open, and whose channel a failed widen dropped, is reported again on its own")
+		public void testChangedCiphertextOfFileWhoseWidenFailed() throws Exception {
+			SignaledSource source = serveWithSource();
+			Path versionOne = writeVersions();
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "written");
+			Files.write(ciphertext("file.txt"), Files.readAllBytes(versionOne));
+			changes(source, true);
+			assertStatus(Errno.EIO, new ReadRequest(file, 0, 4));
+
+			ChangesResponse afterWiden = changes(source, false);
+			Assertions.assertEquals(List.of(file), afterWiden.attributes().stream().map(Attributes::nodeId).toList());
+			assertRefusedByVault(1);
+		}
+
+		/**
+		 * Asserts that exactly that many requests were answered with EIO, each because the vault refused to save over a ciphertext changed outside.
+		 */
+		private void assertRefusedByVault(int count) {
+			Assertions.assertEquals(count, ops.unexpectedFailures.size());
+			for (Exception failure : ops.unexpectedFailures) {
+				Assertions.assertTrue(failure.getMessage().contains("Ciphertext changed outside of this file system"), failure::toString);
+			}
+		}
+
+		@Test
 		@DisplayName("a file whose ciphertext was replaced while it is open for reading refuses a truncation with ESTALE, leaves the replacement as it is and keeps reading the version it was opened on")
 		public void testTruncateAfterCiphertextReplaced() throws IOException {
 			Path versionOne = writeVersions();
@@ -2463,6 +2548,74 @@ public class FileSystemOperationsTest {
 			Mockito.verify(failing, Mockito.never()).force(false);
 			Assertions.assertEquals("0123", read(file, 0, 4));
 			assertStatus(Errno.ESTALE, new GetattrRequest(other));
+		}
+
+		@Test
+		@DisplayName("a file whose writable channel failed to close refuses writes and truncation with ESTALE until it is forgotten, and is still read")
+		public void testWriteAfterFailedClose() throws IOException {
+			UncheckedIOException failure = new UncheckedIOException(new IOException("disk on fire"));
+			ops.channelWrapper = channel -> hooked(channel, Map.of(ChannelCall.CLOSE, () -> {
+				throw failure;
+			}));
+			write(file, 0, "ab");
+			ops.channelWrapper = UnaryOperator.identity();
+			assertStatus(Errno.EIO, new CloseRequest(file, 0));
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("cd".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 4, 0, EPOCH, EPOCH));
+
+			Assertions.assertEquals("ab23456789", read(file, 0, 100));
+			FileChannel reading = ops.openedChannels.getLast();
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+			Assertions.assertFalse(reading.isOpen());
+			ok(new ForgetRequest(file, 1), ForgetResponse.class);
+			long again = lookup(ROOT, "file.txt").nodeId();
+			write(again, 0, "cd");
+			Assertions.assertEquals("cd23456789", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file whose channel for reading failed to close, when widened or closed, is still written")
+		public void testWriteAfterFailedReadOnlyClose() throws IOException {
+			UncheckedIOException failure = new UncheckedIOException(new IOException("disk on fire"));
+			UnaryOperator<FileChannel> failingClose = channel -> hooked(channel, Map.of(ChannelCall.CLOSE, () -> {
+				throw failure;
+			}));
+			ops.channelWrapper = failingClose;
+			read(file, 0, 4);
+			ops.channelWrapper = UnaryOperator.identity();
+			// the write widens the channel, which closes the narrower one
+			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("ab".getBytes(StandardCharsets.UTF_8))));
+			write(file, 0, "ab");
+			ok(new CloseRequest(file, 0), CloseResponse.class);
+
+			ops.channelWrapper = failingClose;
+			read(file, 0, 4);
+			ops.channelWrapper = UnaryOperator.identity();
+			assertStatus(Errno.EIO, new CloseRequest(file, 0));
+			write(file, 2, "cd");
+
+			Assertions.assertEquals("abcd456789", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(failure, failure), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a file whose channel for reading failed to close when a write widened it keeps reading the file it was opened on after a replacement")
+		public void testWidenAfterFailedReadOnlyCloseKeepsItsFile() throws IOException {
+			UncheckedIOException failure = new UncheckedIOException(new IOException("disk on fire"));
+			ops.channelWrapper = channel -> hooked(channel, Map.of(ChannelCall.CLOSE, () -> {
+				throw failure;
+			}));
+			read(file, 0, 4);
+			ops.channelWrapper = UnaryOperator.identity();
+			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("ab".getBytes(StandardCharsets.UTF_8))));
+
+			Files.writeString(root.resolve("replacement.txt"), "ABCDEFGHIJ");
+			Files.move(root.resolve("replacement.txt"), root.resolve("file.txt"), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+
+			Assertions.assertEquals("0123", read(file, 0, 4));
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
 		}
 	}
 
@@ -4812,6 +4965,10 @@ public class FileSystemOperationsTest {
 			write(second, 0, "new");
 			Assertions.assertEquals("new", Files.readString(root.resolve("file.txt")));
 			Assertions.assertEquals("new", read(second, 0, 10));
+			// the writes the leftover channel lost were the deleted file's, so the new one is opened for writing again
+			ok(new CloseRequest(second, 0), CloseResponse.class);
+			write(second, 3, "er");
+			Assertions.assertEquals("newer", Files.readString(root.resolve("file.txt")));
 		}
 
 		@ParameterizedTest(name = "listings are cached: {0}")
