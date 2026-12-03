@@ -103,6 +103,7 @@ final class NodeTable {
 				node.channel = null;
 				node.modes = 0;
 				node.fileKey = null;
+				node.version = null;
 				nodesWithChannel.remove(node);
 			}
 		}

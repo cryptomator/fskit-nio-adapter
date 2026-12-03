@@ -10,18 +10,26 @@
 ///
 /// A value without a lock of its own: the volume keeps it under its state lock.
 public struct CacheValidity<Item: AnyObject> {
-	/// A change the volume made to a file or directory, with the record of its reply.
+	/// A change the volume made to a file or directory, with the records of its reply.
 	public enum OwnChange {
 		/// A `SETATTR`, with the bit set of the attributes it applied.
 		case setattr(applied: UInt8, Attributes)
 		/// A `WRITE` that ended at the given offset.
 		case write(end: UInt64, Attributes)
-		/// A create, link, removal or rename in a directory, with the directory's record.
-		case entries(Attributes)
+		/// A create, link, removal or rename in a directory, with the directory's records from before and after it. The one from before shows a change outside made just ahead of it, which the one after it would hide.
+		case entries(before: Attributes, Attributes)
 
 		var record: Attributes {
 			switch self {
-			case let .setattr(_, record), let .write(_, record), let .entries(record): record
+			case let .setattr(_, record), let .write(_, record), let .entries(_, record): record
+			}
+		}
+
+		/// The records to judge for the change, in the server's order. For a change of the entries, the directory's record read before the change comes first, and is judged like one that arrived while the change was in flight.
+		var records: [Attributes] {
+			switch self {
+			case let .setattr(_, record), let .write(_, record): [record]
+			case let .entries(before, record): [before, record]
 			}
 		}
 	}
@@ -146,7 +154,7 @@ public struct CacheValidity<Item: AnyObject> {
 		entries[nodeId]?.settable |= fields & Messages.attributeSize != 0 ? fields | Messages.attributeModified : fields
 	}
 
-	/// Notes the end of one of the volume's own changes. While others are still in flight, judges its record at once in the fields none of them sets. Once none is in flight, applies the changes to the baseline in the server's order, whichever order their replies arrived in. Each record that waited, the changes' own included, is then judged against the baseline of its generation, and each sampled one against the final baseline.
+	/// Notes the end of one of the volume's own changes. While others are still in flight, judges its records at once in the fields none of them sets. Once none is in flight, applies the changes to the baseline in the server's order, whichever order their replies arrived in. Each record that waited, the changes' own included, is then judged against the baseline of its generation, and each sampled one against the final baseline.
 	///
 	/// - Parameter change: What the change applied, or `nil` for a request that failed.
 	public mutating func ownChangeEnded(_ nodeId: UInt64, _ change: OwnChange?) {
@@ -164,12 +172,14 @@ public struct CacheValidity<Item: AnyObject> {
 		guard entry.ownChanges == 0 else {
 			if let change {
 				let settable = entry.settable
-				judge(change.record, &entry, ignoring: settable)
+				for record in change.records {
+					judge(record, &entry, ignoring: settable)
+				}
 			}
 			return
 		}
 		let changes = entry.changes.sorted { $0.record.generation < $1.record.generation }
-		let records = (entry.waiting + changes.map(\.record)).sorted { $0.generation < $1.generation }
+		let records = (entry.waiting + changes.flatMap(\.records)).sorted { $0.generation < $1.generation }
 		var next = changes.startIndex
 		for record in records {
 			while next < changes.endIndex, changes[next].record.generation <= record.generation {

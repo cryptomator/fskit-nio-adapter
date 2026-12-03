@@ -195,9 +195,9 @@ struct BridgeClientTests {
 		return switch frame.opcode {
 		case .write: Messages.frame(for: WriteResponse(written: 1, attributes: attributes, freeSpace: freeSpace), opcode: .write, requestId: frame.requestId)
 		case .setattr: Messages.frame(for: SetattrResponse(applied: Messages.attributeSize, attributes: attributes, freeSpace: freeSpace), opcode: .setattr, requestId: frame.requestId)
-		case .create: Messages.frame(for: CreateResponse(attributes: attributes, name: "new", directoryAttributes: attributes, freeSpace: freeSpace), opcode: .create, requestId: frame.requestId)
+		case .create: Messages.frame(for: CreateResponse(attributes: attributes, name: "new", directoryAttributesBefore: attributes, directoryAttributes: attributes, freeSpace: freeSpace), opcode: .create, requestId: frame.requestId)
 		case .getattr: Messages.frame(for: GetattrResponse(attributes: attributes), opcode: .getattr, requestId: frame.requestId)
-		case .remove: Messages.frame(for: RemoveResponse(attributes: attributes, directoryAttributes: attributes, freeSpace: freeSpace), opcode: .remove, requestId: frame.requestId)
+		case .remove: Messages.frame(for: RemoveResponse(attributes: attributes, directoryAttributesBefore: attributes, directoryAttributes: attributes, freeSpace: freeSpace), opcode: .remove, requestId: frame.requestId)
 		default: Messages.frame(for: SyncResponse(freeSpace: freeSpace), opcode: frame.opcode, requestId: frame.requestId)
 		}
 	}

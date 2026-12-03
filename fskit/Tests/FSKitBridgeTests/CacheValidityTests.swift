@@ -581,21 +581,48 @@ struct CacheValidityTests {
 		var validity = Self.trackingDirectory(item)
 
 		validity.ownChangeBegan(Self.file, setting: Messages.attributeSize | Messages.attributeModified)
-		validity.ownChangeEnded(Self.file, .entries(Self.directory(size: 96, modified: 200, generation: 11)))
+		validity.ownChangeEnded(Self.file, .entries(before: Self.directory(generation: 11), Self.directory(size: 96, modified: 200, generation: 12)))
 		#expect(!Self.due(&validity))
-		validity.compare(Self.directory(size: 96, modified: 200, generation: 12), .locked)
+		validity.compare(Self.directory(size: 96, modified: 200, generation: 13), .locked)
 
 		#expect(!Self.due(&validity))
 	}
 
-	@Test func aRecordReadBeforeAnOwnChangeOfTheEntriesThatShowsAnOutsideChangeIsJudgedAgainstTheBaselineOfItsGeneration() {
+	@Test func theRecordFromBeforeAnOwnChangeOfTheEntriesThatShowsAnOutsideChangeMakesTheInvalidationDue() {
 		let item = Item()
 		var validity = Self.trackingDirectory(item)
 		validity.ownChangeBegan(Self.file, setting: Messages.attributeSize | Messages.attributeModified)
 
-		// a sweep read the directory after an entry was created outside, before the volume created one
+		// an entry was removed outside just before the volume created one, which leaves the size as it was
+		validity.ownChangeEnded(Self.file, .entries(before: Self.directory(size: 32, modified: 150, generation: 11), Self.directory(size: 64, modified: 200, generation: 12)))
+
+		#expect(Self.claimed(&validity, item) == [.invalidate])
+	}
+
+	@Test(arguments: [false, true])
+	func theRecordsFromBeforeOwnChangesOfTheEntriesWhoseRepliesArriveReversedAreJudgedInTheServersOrder(changedOutside: Bool) {
+		let item = Item()
+		var validity = Self.trackingDirectory(item)
+		validity.ownChangeBegan(Self.file, setting: Messages.attributeSize | Messages.attributeModified)
+		validity.ownChangeBegan(Self.file, setting: Messages.attributeSize | Messages.attributeModified)
+
+		// the second change read the directory after the first one, and after a change outside if there was one
+		let between = changedOutside ? Self.directory(size: 128, modified: 250, generation: 13) : Self.directory(size: 96, modified: 200, generation: 13)
+		validity.ownChangeEnded(Self.file, .entries(before: between, Self.directory(size: 128, modified: 300, generation: 14)))
+		#expect(!Self.due(&validity))
+		validity.ownChangeEnded(Self.file, .entries(before: Self.directory(generation: 11), Self.directory(size: 96, modified: 200, generation: 12)))
+
+		#expect(Self.due(&validity) == changedOutside)
+	}
+
+	@Test func aRecordReadWhileAnOwnChangeOfTheEntriesIsInFlightThatShowsAnOutsideChangeIsJudgedAgainstTheBaselineOfItsGeneration() {
+		let item = Item()
+		var validity = Self.trackingDirectory(item)
+		validity.ownChangeBegan(Self.file, setting: Messages.attributeSize | Messages.attributeModified)
+
+		// a sweep read the directory while an entry created outside was in it. Once that entry was gone and the directory's time restored, the volume read the directory before its create.
 		validity.compare(Self.directory(size: 96, modified: 150, generation: 11), .locked)
-		validity.ownChangeEnded(Self.file, .entries(Self.directory(size: 128, modified: 200, generation: 12)))
+		validity.ownChangeEnded(Self.file, .entries(before: Self.directory(generation: 12), Self.directory(size: 96, modified: 200, generation: 13)))
 
 		#expect(Self.claimed(&validity, item) == [.invalidate])
 	}
@@ -606,8 +633,8 @@ struct CacheValidityTests {
 		validity.ownChangeBegan(Self.file, setting: Messages.attributeSize | Messages.attributeModified)
 
 		// a lookup that read the directory while the server created an entry in it
-		validity.compare(Self.directory(size: 96, modified: 150, generation: 11), .sampled)
-		validity.ownChangeEnded(Self.file, .entries(Self.directory(size: 96, modified: 200, generation: 12)))
+		validity.compare(Self.directory(size: 96, modified: 150, generation: 12), .sampled)
+		validity.ownChangeEnded(Self.file, .entries(before: Self.directory(generation: 11), Self.directory(size: 96, modified: 200, generation: 13)))
 
 		#expect(!Self.due(&validity))
 	}
@@ -714,11 +741,11 @@ struct CacheValidityTests {
 
 		// the server could not read the directory after the create and replied with its last known record
 		validity.ownChangeBegan(Self.file, setting: Messages.attributeSize | Messages.attributeModified)
-		validity.ownChangeEnded(Self.file, .entries(Self.directory(generation: 11)))
-		validity.compare(Self.directory(size: 96, modified: 200, generation: 12), .locked)
+		validity.ownChangeEnded(Self.file, .entries(before: Self.directory(generation: 11), Self.directory(generation: 12)))
+		validity.compare(Self.directory(size: 96, modified: 200, generation: 13), .locked)
 		#expect(Self.claimed(&validity, item) == [.invalidate])
 
-		validity.compare(Self.directory(size: 96, modified: 200, generation: 13), .locked)
+		validity.compare(Self.directory(size: 96, modified: 200, generation: 14), .locked)
 		#expect(!Self.due(&validity))
 	}
 }

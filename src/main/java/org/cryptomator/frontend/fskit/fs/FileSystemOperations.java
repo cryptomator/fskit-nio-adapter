@@ -89,6 +89,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -100,7 +101,7 @@ import static org.cryptomator.frontend.fskit.fs.PathLocks.Requirement.writePath;
 /**
  * Serves the operations of one mounted volume against a root {@link Path}.
  * <p>
- * Requests run concurrently. Each operation takes the lock set of {@link PathLocks} that its entries need, then the data locks of its nodes, in ascending node id where it needs several. An operation reads its nodes' paths before it takes the set. Once it holds the set, it checks that they are unchanged, and otherwise starts again. An entry's attributes are read, stamped with a generation and published under its sampling lock, and every operation that changes them samples them again afterwards, so that a higher generation always means a later state. Which responses also read them under the node's data lock, and for a directory under the read lock of its entries, is part of the protocol (see its generation note).
+ * Requests run concurrently. Each operation takes the lock set of {@link PathLocks} that its entries need, then the data locks of its nodes, in ascending node id where it needs several. An operation reads its nodes' paths before it takes the set. Once it holds the set, it checks that they are unchanged, and otherwise starts again. A {@code SYNC} reads the attributes of a file it saves without the set first, and takes the set only when the file's path did not resolve or a rename moved the file meanwhile (see {@link #forceWithoutPathLocks}). An entry's attributes are read, stamped with a generation and published under its sampling lock, and every operation that changes them samples them again afterwards, so that a higher generation always means a later state. Which responses also read them under the node's data lock, and for a directory under the read lock of its entries, is part of the protocol (see its generation note).
  * <p>
  * Lock order, outermost first: the lock set, data locks, a sampling lock or the monitor of an unlinked node, the monitor of {@link DirectorySnapshots} or of {@link ChangeTracker}, the monitor of {@link NodeTable}.
  */
@@ -261,10 +262,14 @@ public class FileSystemOperations implements Closeable {
 			boolean setsTimes = times != 0 && settableByPath;
 			// the backing file system may need the owner's read permission to set times, so they go ahead of a mode without it and after a mode with it
 			boolean timesFirst = setsMode && (request.mode() & 0400) == 0;
+			boolean setsSize = (request.valid() & Messages.ATTRIBUTE_SIZE) != 0 && node.type == NodeType.FILE;
+			// a change of the size or the modification time would carry the version past a change made outside. Checked whatever the type last read, which a replacement outside may have changed.
+			boolean changesVersion = (request.valid() & Messages.ATTRIBUTE_SIZE) != 0 || setsTimes && (times & Messages.ATTRIBUTE_MODIFIED) != 0;
+			Node.Version start = changesVersion ? beginChange(node) : null;
 			int applied = 0;
 			boolean sizeEstablished = false;
 			try {
-				if ((request.valid() & Messages.ATTRIBUTE_SIZE) != 0 && node.type == NodeType.FILE) {
+				if (setsSize) {
 					// a size the file already has changes neither it nor its time, which a client that compares the reply relies on
 					if (truncateOrExpand(node, request.size())) {
 						applied |= Messages.ATTRIBUTE_SIZE;
@@ -285,6 +290,13 @@ public class FileSystemOperations implements Closeable {
 				}
 			} catch (IOException | RuntimeException e) {
 				if (applied == 0) {
+					if (setsSize) {
+						// a size change may have written part of what it was asked for
+						recover(node, start, e);
+					} else if (start != null) {
+						// nothing was applied, so the file is still the version the change started from
+						node.version = start;
+					}
 					throw e;
 				}
 				FailureLog.warn(LOG, "Unable to apply every attribute requested for node " + node.id + ". Replying with the ones that took effect.", e);
@@ -296,7 +308,13 @@ public class FileSystemOperations implements Closeable {
 					last.nodeId(), last.parentId(), //
 					(established & Messages.ATTRIBUTE_MODIFIED) != 0 ? request.modified() : last.modified(), //
 					(established & Messages.ATTRIBUTE_ACCESSED) != 0 ? request.accessed() : last.accessed(), //
-					last.created(), last.generation()));
+					last.created(), last.generation()), read -> {
+				if (start != null) {
+					node.version = start.after(read, (established & Messages.ATTRIBUTE_SIZE) != 0);
+				} else {
+					seedVersion(node, read);
+				}
+			});
 			return new SetattrResponse(applied, attributes, freeSpace());
 		});
 	}
@@ -370,6 +388,7 @@ public class FileSystemOperations implements Closeable {
 	private CreateResponse create(CreateRequest request, Node directory, Path target) throws IOException {
 		Set<PosixFilePermission> permissions = FileAttributesUtil.octalModeToPosixPermissions(request.mode());
 		FileAttribute<?>[] initialPermissions = posix ? new FileAttribute<?>[]{PosixFilePermissions.asFileAttribute(permissions)} : new FileAttribute<?>[0];
+		Attributes directoryBefore = refresh(directory);
 		FileChannel channel = null;
 		switch (request.type()) {
 			// whoever creates a file may write to it whatever its mode, which takes a channel opened while creating it.
@@ -381,21 +400,22 @@ public class FileSystemOperations implements Closeable {
 		if (posix) {
 			applyExactly(target, permissions);
 		}
-		return added(target, request.type(), request.mode(), 0, directory, channel, CreateResponse::new);
+		return added(target, request.type(), request.mode(), 0, directory, directoryBefore, channel, CreateResponse::new);
 	}
 
 	@FunctionalInterface
 	private interface AddedReply<R> {
 
-		R of(Attributes attributes, String name, Attributes directoryAttributes, FreeSpace freeSpace);
+		R of(Attributes attributes, String name, Attributes directoryAttributesBefore, Attributes directoryAttributes, FreeSpace freeSpace);
 	}
 
 	/**
 	 * Gives an entry that was just created in a directory its node and builds the reply. The type, mode and size are what the entry was created with, which the reply reports if its attributes cannot be read.
 	 *
+	 * @param directoryBefore The directory's attributes, read under the write lock of its entries before the entry was created
 	 * @param channel The channel the entry was created with, or {@code null}
 	 */
-	private <R> R added(Path entry, NodeType type, int mode, long size, Node directory, @Nullable FileChannel channel, AddedReply<R> reply) {
+	private <R> R added(Path entry, NodeType type, int mode, long size, Node directory, Attributes directoryBefore, @Nullable FileChannel channel, AddedReply<R> reply) {
 		Node node = hold(storedPathOrElse(entry), type, directory);
 		try (var _ = lockDataForWriting(node)) {
 			closeLeftoverChannel(node);
@@ -404,8 +424,8 @@ public class FileSystemOperations implements Closeable {
 				nodes.setChannel(node, channel, Messages.MODE_READ | Messages.MODE_WRITE, null);
 			}
 			Timestamp now = now();
-			Attributes attributes = refreshAfterChange(node, _ -> new Attributes(type, mode, size, node.id, node.parentId, now, now, now, 0));
-			return reply.of(attributes, name(node), refreshAfterChange(directory, UnaryOperator.identity()), freeSpace());
+			Attributes attributes = refreshAfterChange(node, _ -> new Attributes(type, mode, size, node.id, node.parentId, now, now, now, 0), read -> seedVersion(node, read));
+			return reply.of(attributes, name(node), directoryBefore, refreshAfterChange(directory, UnaryOperator.identity()), freeSpace());
 		}
 	}
 
@@ -464,6 +484,7 @@ public class FileSystemOperations implements Closeable {
 				}
 				try (var _ = lockData(node, true)) {
 					Attributes attributes = refresh(node);
+					Attributes directoryBefore = refresh(directory);
 					try {
 						Files.delete(node.path);
 					} catch (DirectoryNotEmptyException e) {
@@ -471,7 +492,7 @@ public class FileSystemOperations implements Closeable {
 						Files.delete(node.path);
 					}
 					nodes.unlink(node);
-					return new RemoveResponse(attributes, refreshAfterChange(directory, UnaryOperator.identity()), freeSpace());
+					return new RemoveResponse(attributes, directoryBefore, refreshAfterChange(directory, UnaryOperator.identity()), freeSpace());
 				}
 			}
 		}
@@ -521,6 +542,8 @@ public class FileSystemOperations implements Closeable {
 				replaced = null;
 			}
 			Path target = existing != null && existing.sameName() ? existing.path() : destinationDirectory.path.resolve(compose(request.destinationName()));
+			Attributes sourceDirectoryBefore = refresh(sourceDirectory);
+			Attributes destinationDirectoryBefore = destinationDirectory == sourceDirectory ? sourceDirectoryBefore : refresh(destinationDirectory);
 			try {
 				// A move that is not atomic may copy the source and delete it, which leaves an open channel on the deleted file.
 				// It also deletes the target before anything has taken its place.
@@ -553,7 +576,7 @@ public class FileSystemOperations implements Closeable {
 			nodes.move(node, storedPathOrElse(target), destinationDirectory);
 			// listings of the moved directory and below it hold names, which are resolved against the directory's path when they are served
 			Attributes attributes = refreshAfterChange(node, last -> new Attributes(last.type(), last.mode(), last.size(), last.nodeId(), destinationDirectory.id, last.modified(), last.accessed(), last.created(), last.generation()));
-			return new RenameResponse(name(node), attributes, refreshAfterChange(sourceDirectory, UnaryOperator.identity()), refreshAfterChange(destinationDirectory, UnaryOperator.identity()), replaced != null ? replaced.attributes : null, freeSpace());
+			return new RenameResponse(name(node), attributes, sourceDirectoryBefore, refreshAfterChange(sourceDirectory, UnaryOperator.identity()), destinationDirectoryBefore, refreshAfterChange(destinationDirectory, UnaryOperator.identity()), replaced != null ? replaced.attributes : null, freeSpace());
 		}
 	}
 
@@ -580,7 +603,7 @@ public class FileSystemOperations implements Closeable {
 				ensureOpen(node, request.modes() & (Messages.MODE_READ | Messages.MODE_WRITE));
 			}
 			try {
-				return new OpenResponse(refresh(node));
+				return new OpenResponse(refresh(node, read -> seedVersion(node, read)));
 			} catch (IOException | RuntimeException e) {
 				// the client takes a failed open for none and never closes what it opened
 				if (opened) {
@@ -594,6 +617,15 @@ public class FileSystemOperations implements Closeable {
 	private CloseResponse close(CloseRequest request) throws IOException {
 		return onNode(request.nodeId(), true, node -> {
 			if ((request.keptModes() & (Messages.MODE_READ | Messages.MODE_WRITE)) == 0) {
+				try {
+					checkBeforeSave(node);
+				} catch (IOException e) {
+					// the close saves all the same, and whether that went over a change made outside cannot be told afterwards
+					node.writeLost = true;
+				} catch (RuntimeException e) {
+					FailureLog.warn(LOG, "Unable to read the attributes of node " + node.id + " before closing its channel.", e);
+					node.writeLost = true;
+				}
 				closeChannel(node);
 				if (node.writeLost) {
 					// writes stay refused until FSKit forgets the item, which only a revoke brings about, so every close of a node that lost writes fails and the extension revokes the item
@@ -613,8 +645,9 @@ public class FileSystemOperations implements Closeable {
 			held.lock();
 			try {
 				assertNotForgotten(node);
-				if (needsOpening(node, Messages.MODE_READ)) {
-					// a channel is swapped only under the write lock, which cannot be had while holding the read lock
+				boolean exclusive = needsOpening(node, Messages.MODE_READ) || needsVersion(node);
+				if (exclusive) {
+					// a channel is swapped, and a version seeded, only under the write lock, which cannot be had while holding the read lock
 					held.unlock();
 					held = node.data.writeLock();
 					held.lock();
@@ -626,7 +659,11 @@ public class FileSystemOperations implements Closeable {
 					// read until the buffer is full or the file ends
 				}
 				// after the bytes, since reading may have changed the access time
-				return new ReadResponse(refresh(node), data.flip());
+				return new ReadResponse(refresh(node, read -> {
+					if (exclusive) {
+						seedVersion(node, read);
+					}
+				}), data.flip());
 			} finally {
 				held.unlock();
 			}
@@ -640,38 +677,90 @@ public class FileSystemOperations implements Closeable {
 				throw new StatusException(Errno.EINVAL);
 			}
 			FileChannel channel = ensureOpen(node, Messages.MODE_WRITE);
+			Node.Version start = beginChange(node);
 			ByteBuffer data = request.data().duplicate();
 			int length = data.remaining();
-			while (data.hasRemaining()) {
-				channel.write(data, request.offset() + data.position() - request.data().position());
+			try {
+				while (data.hasRemaining()) {
+					channel.write(data, request.offset() + data.position() - request.data().position());
+				}
+			} catch (IOException | RuntimeException e) {
+				// a write that failed may have written part of its data
+				recover(node, start, e);
+				throw e;
 			}
 			long end = request.offset() + length;
-			Attributes attributes = refreshAfterChange(node, last -> new Attributes(last.type(), last.mode(), Math.max(last.size(), end), last.nodeId(), last.parentId(), now(), last.accessed(), last.created(), last.generation()));
+			Attributes attributes = refreshAfterChange(node, last -> new Attributes(last.type(), last.mode(), Math.max(last.size(), end), last.nodeId(), last.parentId(), now(), last.accessed(), last.created(), last.generation()), read -> {
+				if (start != null) {
+					node.version = start.after(read, end > start.size());
+				}
+			});
 			return new WriteResponse(length, attributes, freeSpace());
 		});
 	}
 
 	private SyncResponse sync() throws IOException {
-		IOException firstFailure = null;
+		Exception firstFailure = null;
 		for (Node node : nodes.withChannel()) {
-			Lock lock = node.data.readLock();
-			// waits for a close in progress; the closed channel is not forced
-			lock.lock();
 			try {
-				FileChannel channel = node.channel;
-				if (channel != null) {
-					channel.force(false);
+				if (!forceWithoutPathLocks(node)) {
+					// the path did not resolve, or a rename through the volume moved the file while it was read: checked again under the lock set, which waits for such a rename
+					onNode(node.id, false, held -> {
+						FileChannel channel = held.channel;
+						if (channel != null) {
+							checkBeforeSave(held);
+							channel.force(false);
+						}
+						return null;
+					});
 				}
-			} catch (IOException e) {
-				firstFailure = firstFailure != null ? firstFailure : e;
-			} finally {
-				lock.unlock();
+			} catch (IOException | RuntimeException e) {
+				// a node forgotten meanwhile had its channel closed
+				if (!(node.forgotten && e instanceof StatusException)) {
+					firstFailure = firstFailure != null ? firstFailure : e;
+				}
 			}
 		}
-		if (firstFailure != null) {
-			throw firstFailure;
+		if (firstFailure instanceof IOException e) {
+			throw e;
+		} else if (firstFailure != null) {
+			throw (RuntimeException) firstFailure;
 		}
 		return new SyncResponse(freeSpace());
+	}
+
+	/**
+	 * Checks a node's file as {@link #checkBeforeSave} does and forces its channel, under the node's data lock alone. A {@code SYNC} tries this first, since path locks can be held up by a rename that waits for an open of a FIFO. The node's own rename or removal takes its data lock for writing and so waits for this method. A rename of a directory above it does not.
+	 *
+	 * @return {@code false} if the file's path did not resolve or changed while it was read, as when such a rename moved it, in which case nothing was checked or forced
+	 */
+	private boolean forceWithoutPathLocks(Node node) throws IOException {
+		Lock lock = node.data.readLock();
+		// waits for a close in progress; the closed channel is not forced
+		lock.lock();
+		try {
+			FileChannel channel = node.channel;
+			if (channel == null) {
+				return true;
+			}
+			Path path = node.path;
+			boolean changed;
+			try {
+				changed = changedBeforeSave(node, path);
+			} catch (NoSuchFileException e) {
+				return false;
+			}
+			if (!at(node, path)) {
+				return false;
+			}
+			if (changed) {
+				node.writeLost = true;
+			}
+			channel.force(false);
+			return true;
+		} finally {
+			lock.unlock();
+		}
 	}
 
 	/**
@@ -747,8 +836,9 @@ public class FileSystemOperations implements Closeable {
 		// checked as the backing file system spells it, since a vault's normalization can lengthen a target
 		String stored = target.toString();
 		checkLinkTarget(stored);
+		Attributes directoryBefore = refresh(directory);
 		Files.createSymbolicLink(link, target);
-		return added(link, NodeType.SYMLINK, DEFAULT_FILE_MODE, utf8Length(stored), directory, null, SymlinkResponse::new);
+		return added(link, NodeType.SYMLINK, DEFAULT_FILE_MODE, utf8Length(stored), directory, directoryBefore, null, SymlinkResponse::new);
 	}
 
 	private static void checkLinkTarget(String target) throws StatusException {
@@ -1110,6 +1200,11 @@ public class FileSystemOperations implements Closeable {
 				// a node that was only listed leaves the table whenever the listings need room, which would drop its channel unclosed
 				throw new StatusException(Errno.ESTALE);
 			}
+			if (node.writeLost && (widened & Messages.MODE_WRITE) != 0) {
+				throw new StatusException(Errno.ESTALE);
+			}
+			// closing the channel to swap in a wider one saves what it holds
+			checkBeforeSave(node);
 			// a channel cannot be upgraded in place, so open one with the widened modes and swap it in
 			// read before the open, so that a file replaced in between makes a later reopen fail rather than reach the replacement
 			Object fileKey = node.fileKey == null && needsFileKey(widened) ? fileKeyOrNull(node) : node.fileKey;
@@ -1191,6 +1286,97 @@ public class FileSystemOperations implements Closeable {
 		}
 	}
 
+	/**
+	 * Begins a write or a change of the size or modification time of a file. It is refused if the node lost writes, or if the file {@link #changedOutside changed outside} the volume: the kernel's pages, which the change may write back, belong to the old version. Such a refusal makes the node lose writes, so that the kernel's retries are refused as well.
+	 *
+	 * @return The version the change starts from, or {@code null} if none is known. The node has none until the change has been applied.
+	 * @throws StatusException With {@code ESTALE} if the change is refused
+	 */
+	private Node.@Nullable Version beginChange(Node node) throws IOException {
+		if (node.writeLost) {
+			throw new StatusException(Errno.ESTALE);
+		}
+		if (needsVersion(node)) {
+			// a path that no longer resolves fails the change, and the change starts from the file as it is
+			node.version = Node.Version.of(readFileAttributes(node.path));
+		} else if (changedOutside(node)) {
+			node.writeLost = true;
+			throw new StatusException(Errno.ESTALE);
+		}
+		// a removed item has no path to compare, and only its open channel changes it
+		Node.Version start = node.unlinked ? null : node.version;
+		node.version = null;
+		return start;
+	}
+
+	/**
+	 * @return Whether the node's file is no longer its {@link Node#version version}
+	 * @throws NoSuchFileException If the path no longer resolves, as after its directory was renamed outside: the channel still reaches the file, but whether someone changed it at its new path cannot be told
+	 */
+	private boolean changedOutside(Node node) throws IOException {
+		Node.Version version = node.version;
+		if (version == null || node.unlinked) {
+			return false;
+		}
+		return !version.equals(Node.Version.of(readFileAttributes(node.path)));
+	}
+
+	/**
+	 * @return Whether the node has a channel but no {@link Node#version version}: the channel was opened by a request that could not read the attributes afterwards, or the file could not be read after the server's last change
+	 */
+	private static boolean needsVersion(Node node) {
+		return node.channel != null && node.version == null && !node.unlinked;
+	}
+
+	/**
+	 * Gives a node whose channel has no {@link Node#version version} yet that of its file as just read: the channel was just opened, or the file could not be read after the server's last change. Called under the node's data lock for writing.
+	 */
+	private static void seedVersion(Node node, BasicFileAttributes read) {
+		if (needsVersion(node)) {
+			node.version = Node.Version.of(read);
+		}
+	}
+
+	/**
+	 * Gives the node the version of its file after a change that failed, possibly part way, under the key the change started from, so that a file put in its place meanwhile still counts as changed outside. Leaves it unknown if the file cannot be read.
+	 *
+	 * @param start The version the change started from, or {@code null} if none was known
+	 * @param failure The change's failure, which takes a failed read as suppressed
+	 */
+	private void recover(Node node, Node.@Nullable Version start, Exception failure) {
+		if (start == null) {
+			return;
+		}
+		try {
+			node.version = start.after(readFileAttributes(node.path), true);
+		} catch (IOException | RuntimeException suppressed) {
+			failure.addSuppressed(suppressed);
+		}
+	}
+
+	/**
+	 * Makes the node lose writes if its file changed outside the volume, before a channel with write mode saves what it holds. On a vault, cryptofs takes the time of the file after such a save for its own, which hides the change from a later {@link #beginChange}. A {@code SYNC} calls it under the node's data lock for reading: every request that reads {@link Node#writeLost} holds that lock for writing.
+	 *
+	 * @throws IOException If the file cannot be read, in which case the caller saves nothing or makes the node lose writes
+	 */
+	private void checkBeforeSave(Node node) throws IOException {
+		if (changedBeforeSave(node, node.path)) {
+			node.writeLost = true;
+		}
+	}
+
+	/**
+	 * @return Whether the file of a node whose channel has write mode, read at the given path, is no longer its {@link Node#version version}. Its attributes are read also while the version is not known, so that a path that no longer resolves fails the request that saves all the same.
+	 */
+	private boolean changedBeforeSave(Node node, Path path) throws IOException {
+		if ((node.modes & Messages.MODE_WRITE) == 0 || node.unlinked) {
+			return false;
+		}
+		Node.Version version = node.version;
+		BasicFileAttributes read = readFileAttributes(path);
+		return version != null && !version.equals(Node.Version.of(read));
+	}
+
 	private static Set<OpenOption> openOptions(int modes) {
 		Set<OpenOption> options = new HashSet<>();
 		options.add(LinkOption.NOFOLLOW_LINKS);
@@ -1249,6 +1435,13 @@ public class FileSystemOperations implements Closeable {
 	}
 
 	private Attributes refresh(Node node) throws IOException {
+		return refresh(node, _ -> {});
+	}
+
+	/**
+	 * @param read Receives the attributes read by path, which an unlinked node has none of
+	 */
+	private Attributes refresh(Node node, Consumer<BasicFileAttributes> read) throws IOException {
 		return sampled(node, () -> {
 			if (node.unlinked) {
 				// nothing can be read by path anymore; only the size still changes, through the open channel
@@ -1257,7 +1450,9 @@ public class FileSystemOperations implements Closeable {
 				node.attributes = new Attributes(last.type(), last.mode(), size, last.nodeId(), last.parentId(), last.modified(), last.accessed(), last.created(), generations.incrementAndGet());
 				return node.attributes;
 			}
-			return publish(node, readFileAttributes(node.path));
+			BasicFileAttributes attributes = readFileAttributes(node.path);
+			read.accept(attributes);
+			return publish(node, attributes);
 		});
 	}
 
@@ -1276,8 +1471,15 @@ public class FileSystemOperations implements Closeable {
 	 * @param established Applies to the last known attributes what the change is known to have established
 	 */
 	private Attributes refreshAfterChange(Node node, UnaryOperator<Attributes> established) {
+		return refreshAfterChange(node, established, _ -> {});
+	}
+
+	/**
+	 * @param read Receives the attributes read by path, unless the node is unlinked or reading them fails
+	 */
+	private Attributes refreshAfterChange(Node node, UnaryOperator<Attributes> established, Consumer<BasicFileAttributes> read) {
 		try {
-			return refresh(node);
+			return refresh(node, read);
 		} catch (IOException | RuntimeException e) {
 			FailureLog.warn(LOG, "Unable to read the attributes of node " + node.id + " after changing it. Replying with its last known attributes.", e);
 			return sampled(node, () -> {

@@ -682,42 +682,46 @@ public final class Messages {
 		}
 	}
 
-	public record CreateResponse(Attributes attributes, String name, Attributes directoryAttributes, FreeSpace freeSpace) implements Response {
+	public record CreateResponse(Attributes attributes, String name, Attributes directoryAttributesBefore, Attributes directoryAttributes, FreeSpace freeSpace) implements Response {
 
 		@Override
 		public void encode(ByteBuffer control) {
 			attributes.encode(control);
 			Wire.putString(control, name);
+			directoryAttributesBefore.encode(control);
 			directoryAttributes.encode(control);
 			freeSpace.encode(control);
 		}
 
 		static CreateResponse decode(ByteBuffer control) throws ProtocolException {
-			return new CreateResponse(Attributes.decode(control), Wire.getString(control), Attributes.decode(control), FreeSpace.decode(control));
+			return new CreateResponse(Attributes.decode(control), Wire.getString(control), Attributes.decode(control), Attributes.decode(control), FreeSpace.decode(control));
 		}
 	}
 
-	public record RemoveResponse(Attributes attributes, Attributes directoryAttributes, FreeSpace freeSpace) implements Response {
+	public record RemoveResponse(Attributes attributes, Attributes directoryAttributesBefore, Attributes directoryAttributes, FreeSpace freeSpace) implements Response {
 
 		@Override
 		public void encode(ByteBuffer control) {
 			attributes.encode(control);
+			directoryAttributesBefore.encode(control);
 			directoryAttributes.encode(control);
 			freeSpace.encode(control);
 		}
 
 		static RemoveResponse decode(ByteBuffer control) throws ProtocolException {
-			return new RemoveResponse(Attributes.decode(control), Attributes.decode(control), FreeSpace.decode(control));
+			return new RemoveResponse(Attributes.decode(control), Attributes.decode(control), Attributes.decode(control), FreeSpace.decode(control));
 		}
 	}
 
-	public record RenameResponse(String name, Attributes attributes, Attributes sourceDirectoryAttributes, Attributes destinationDirectoryAttributes, @Nullable Attributes replacedAttributes, FreeSpace freeSpace) implements Response {
+	public record RenameResponse(String name, Attributes attributes, Attributes sourceDirectoryAttributesBefore, Attributes sourceDirectoryAttributes, Attributes destinationDirectoryAttributesBefore, Attributes destinationDirectoryAttributes, @Nullable Attributes replacedAttributes, FreeSpace freeSpace) implements Response {
 
 		@Override
 		public void encode(ByteBuffer control) {
 			Wire.putString(control, name);
 			attributes.encode(control);
+			sourceDirectoryAttributesBefore.encode(control);
 			sourceDirectoryAttributes.encode(control);
+			destinationDirectoryAttributesBefore.encode(control);
 			destinationDirectoryAttributes.encode(control);
 			Wire.putBoolean(control, replacedAttributes != null);
 			if (replacedAttributes != null) {
@@ -727,7 +731,7 @@ public final class Messages {
 		}
 
 		static RenameResponse decode(ByteBuffer control) throws ProtocolException {
-			return new RenameResponse(Wire.getString(control), Attributes.decode(control), Attributes.decode(control), Attributes.decode(control), Wire.getBoolean(control) ? Attributes.decode(control) : null, FreeSpace.decode(control));
+			return new RenameResponse(Wire.getString(control), Attributes.decode(control), Attributes.decode(control), Attributes.decode(control), Attributes.decode(control), Attributes.decode(control), Wire.getBoolean(control) ? Attributes.decode(control) : null, FreeSpace.decode(control));
 		}
 	}
 
@@ -811,18 +815,19 @@ public final class Messages {
 		}
 	}
 
-	public record SymlinkResponse(Attributes attributes, String name, Attributes directoryAttributes, FreeSpace freeSpace) implements Response {
+	public record SymlinkResponse(Attributes attributes, String name, Attributes directoryAttributesBefore, Attributes directoryAttributes, FreeSpace freeSpace) implements Response {
 
 		@Override
 		public void encode(ByteBuffer control) {
 			attributes.encode(control);
 			Wire.putString(control, name);
+			directoryAttributesBefore.encode(control);
 			directoryAttributes.encode(control);
 			freeSpace.encode(control);
 		}
 
 		static SymlinkResponse decode(ByteBuffer control) throws ProtocolException {
-			return new SymlinkResponse(Attributes.decode(control), Wire.getString(control), Attributes.decode(control), FreeSpace.decode(control));
+			return new SymlinkResponse(Attributes.decode(control), Wire.getString(control), Attributes.decode(control), Attributes.decode(control), FreeSpace.decode(control));
 		}
 	}
 

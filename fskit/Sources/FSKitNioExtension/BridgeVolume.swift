@@ -479,7 +479,7 @@ extension BridgeVolume: FSVolume.Handler {
 			let response = try await self.ownEntriesChange(in: request.parentId) {
 				try await self.client.request(request)
 			} directory: {
-				$0.directoryAttributes
+				($0.directoryAttributesBefore, $0.directoryAttributes)
 			}
 			return { state in
 				let item = state.items.item(for: response.attributes.nodeId)
@@ -507,7 +507,7 @@ extension BridgeVolume: FSVolume.Handler {
 			let response = try await self.ownEntriesChange(in: request.parentId) {
 				try await self.client.request(request)
 			} directory: {
-				$0.directoryAttributes
+				($0.directoryAttributesBefore, $0.directoryAttributes)
 			}
 			return { state in
 				FSCreateSymlinkResult(
@@ -537,10 +537,10 @@ extension BridgeVolume: FSVolume.Handler {
 				return try await ownEntriesChange(in: request.sourceParentId) {
 					try await client.request(request)
 				} directory: {
-					$0.sourceDirectoryAttributes
+					($0.sourceDirectoryAttributesBefore, $0.sourceDirectoryAttributes)
 				}
 			} directory: {
-				$0.destinationDirectoryAttributes
+				($0.destinationDirectoryAttributesBefore, $0.destinationDirectoryAttributes)
 			}
 			return try state.withLockUnchecked { state in
 				try required(FSRenameItemResult(
@@ -562,7 +562,7 @@ extension BridgeVolume: FSVolume.Handler {
 			let response = try await ownEntriesChange(in: request.parentId) {
 				try await client.request(request)
 			} directory: {
-				$0.directoryAttributes
+				($0.directoryAttributesBefore, $0.directoryAttributes)
 			}
 			return try state.withLockUnchecked { state in
 				try required(FSRemoveItemResult(
@@ -632,9 +632,12 @@ extension BridgeVolume: FSVolume.Handler {
 
 	/// Sends a request that creates, links, removes or renames an entry in a directory, as one of the volume's own changes to that directory's size and modification time.
 	///
-	/// - Parameter directory: The directory's record in the reply.
-	private func ownEntriesChange<Response>(in nodeId: UInt64, _ send: () async throws -> Response, directory: (Response) -> Attributes) async throws -> Response {
-		try await ownChange(of: nodeId, setting: Messages.attributeSize | Messages.attributeModified, send) { .entries(directory($0)) }
+	/// - Parameter directory: The directory's records in the reply, from before and after the change.
+	private func ownEntriesChange<Response>(in nodeId: UInt64, _ send: () async throws -> Response, directory: (Response) -> (before: Attributes, after: Attributes)) async throws -> Response {
+		try await ownChange(of: nodeId, setting: Messages.attributeSize | Messages.attributeModified, send) {
+			let records = directory($0)
+			return .entries(before: records.before, records.after)
+		}
 	}
 
 	// swiftlint:disable:next function_parameter_count
@@ -680,7 +683,7 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 	private func coherency(_ cacheMode: FSVolume.DataCacheMode) -> FSVolume.KernelCacheCoherencyType {
 		switch cacheMode {
 		case .readWithCache: .readCache
-		// writers cache as well: a page written before a change outside in place goes back over it, which a revoke does not prevent, but a change that replaces the file stays intact, on a vault as well. Without the cache every write waits for its reply, which makes a large write more than twice as slow.
+		// writers cache as well: the server refuses to write a page back over a file whose size, modification time or key changed since it last saw the file, which loses the page but keeps the change. Without the cache every write waits for its reply, which makes a large write more than twice as slow.
 		case .readWriteWithCache: .writeBack
 		default: .noCache
 		}

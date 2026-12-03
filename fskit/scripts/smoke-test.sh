@@ -617,6 +617,15 @@ requests_between() {
 	' "$PROGRAM_LOG"
 }
 
+# writes_before <offset> <node> <name>: prints how many WRITEs of the node the program's log traces from the byte offset up to the lookup of the name, and nothing when that lookup is missing
+writes_before() {
+	tail -c "+$(($1 + 1))" "$PROGRAM_LOG" | LC_ALL=C awk -v kind="BridgeSession - WriteRequest[nodeId=$2," -v to="name=$3]" '
+		!index($0, "BridgeSession - ") { next }
+		index($0, to) { print count + 0; exit }
+		index($0, kind) { count++ }
+	'
+}
+
 # node_of <name> <requests>: prints the node id that the last reply to one of the requests gave the item of that name in the program's log. <requests> is an alternation such as Create|Lookup.
 node_of() {
 	LC_ALL=C sed -n -E "s/.*BridgeSession - ($2)Request\\[[^]]*name=$1[],].*-> ($2)Response\\[attributes=Attributes\\[[^]]*nodeId=([0-9]+),.*/\\3/p" "$PROGRAM_LOG" | tail -n 1
@@ -1378,8 +1387,8 @@ access() {
 
 # Changes the backing store while the volume is mounted, against the rule for fixtures, as a sync client does. A plain directory is changed in place, except the file a writer holds, which is replaced through a rename. In the directory fresh, a file is created and one removed. A vault is changed by replacing a file's ciphertext through a rename, and by adding or removing a ciphertext. A change to the names in a directory other than the root makes the volume drop the names macOS cached in it, which macOS does from 27.2.1 on. So the checks of what a name created or removed outside shows run only there. The checks that the volume's own creates, links, removals and renames keep the names cached run on every release, but only from 27.2.1 on could a wrong invalidation fail them.
 outside() {
-	local name names=(event listed read write removed held writer fresh/vanishes fresh/appears)
-	mkdir "$BACKING/fresh"
+	local name names=(event listed read write removed held writer fresh/vanishes fresh/appears window/gone window/gone2 window/gone3 window/victim window/moved)
+	mkdir "$BACKING/fresh" "$BACKING/window"
 	for name in ${names:#*/appears} truncated; do
 		print -n "version two, which is longer" > "$BACKING/$name.txt"
 	done
@@ -1438,8 +1447,8 @@ keeps_cached() {
 
 # outside_rounds <plain|vault> <backing directory>
 outside_rounds() {
-	local kind="$1" sig="$SCENARIO_DIR/sig-$1" node kept read written
-	integer offset holder
+	local kind="$1" sig="$SCENARIO_DIR/sig-$1" node kept read written early
+	integer offset holder from
 	mkdir -p "$sig"
 	mount_volume "$SCENARIO-$kind" "$kind" rw "$2" "$MNT" || return 0
 	cat "$MNT/event.txt" > /dev/null
@@ -1498,6 +1507,7 @@ outside_rounds() {
 	# FSKit reclaims the revoked item right after the close
 	check "$kind: once it is closed, stat shows the new size" shows_size_within "$MNT/held.txt" 11 2
 	check "$kind: and cat the new content" content_is "$MNT/held.txt" "version one"
+	from=$(wc -c < "$PROGRAM_LOG")
 	holder_write "$MNT/writer.txt" "$sig"
 	holder=$!
 	await_file "$sig/written" || return 0
@@ -1505,16 +1515,22 @@ outside_rounds() {
 	node="$(node_of writer.txt Lookup)"
 	check "$kind: the program's log shows writer.txt looked up" test -n "$node"
 	offset=$(wc -c < "$PROGRAM_LOG")
-	# the writer's cached pages would go back over a change made in place
 	change_outside "$kind" writer.txt replace
 	check "$kind: a CHANGES response names a file a process holds open for writing, with its new size" await_changes_reported "$node" $offset 11
 	sleep 0.5
 	check_fails "$kind: another open while a writer holds it fails" "open: Stale NFS file handle" open_only read "$MNT/writer.txt"
 	check_fails "$kind: an open for writing while a writer holds it fails" "open: Stale NFS file handle" open_only append "$MNT/writer.txt"
+	# the server refuses the writer's cached page, which belongs to the version the replacement took the place of
 	: > "$sig/go3"
-	await_file "$sig/writer-closed"
-	stop_background $holder
-	check "$kind: a writer open since before a change made outside leaves the new size when it closes" shows_size_within "$MNT/writer.txt" 11 3
+	await_writer $holder
+	early="$(writes_before $from "$node" writer.txt.closing)"
+	# macOS also writes a dirty page out by itself now and then. An error of a write it sent before the close reaches no call of the writer
+	if [[ "$early" == 0 ]]; then
+		check "$kind: the close of a writer open since before a change made outside fails with Stale NFS file handle" grep -q "close: Stale NFS file handle" "$sig/writer.out"
+	elif [[ "$early" != <-> ]]; then
+		fail "$kind: the program's log shows which writes of writer.txt came before its close"
+	fi
+	check "$kind: and leaves the new size" shows_size_within "$MNT/writer.txt" 11 3
 	check "$kind: and the new content" content_is "$MNT/writer.txt" "version one"
 	# keeps what the stream still reports of the change apart from the volume's own changes
 	sleep 1
@@ -1548,7 +1564,22 @@ outside_rounds() {
 	check "$kind: and the file holds every line written" content_is "$MNT/own.txt" $'one\ntwo\nthree\nfour'
 	unmount_volume "$SCENARIO-$kind" "$MNT"
 	mount_volume "$SCENARIO-$kind-nosource" "$kind" rw "$2" "$MNT" nosource || return 0
-	check "$kind: stat looks the files up" stat "$MNT/listed.txt" "$MNT/read.txt" "$MNT/write.txt" "$MNT/removed.txt"
+	check "$kind: stat looks the files up" stat "$MNT/listed.txt" "$MNT/read.txt" "$MNT/write.txt" "$MNT/removed.txt" "$MNT/window/gone.txt"
+	if (( DIRECTORY_PURGE )); then
+		# the reply of each change carries the folder's record from before the change, which shows the removal. The invalidation runs once the change has replied.
+		remove_outside "$kind" window/gone.txt
+		check "$kind: the volume creates a file in a folder right after a file there was removed outside" echo_to created "$MNT/window/created.txt"
+		check "$kind: without a source of changes, stat of the removed file then fails with No such file or directory" gone_within "$MNT/window/gone.txt" 1
+		# looked up again, since the invalidation dropped every name in the folder
+		check "$kind: stat looks up window/gone2.txt" stat "$MNT/window/gone2.txt"
+		remove_outside "$kind" window/gone2.txt
+		check "$kind: the volume removes a file in a folder right after another file there was removed outside" rm "$MNT/window/victim.txt"
+		check "$kind: and stat of the file removed outside fails with No such file or directory" gone_within "$MNT/window/gone2.txt" 1
+		check "$kind: stat looks up window/gone3.txt" stat "$MNT/window/gone3.txt"
+		remove_outside "$kind" window/gone3.txt
+		check "$kind: the volume renames a file in a folder right after another file there was removed outside" mv "$MNT/window/moved.txt" "$MNT/window/renamed.txt"
+		check "$kind: and stat of the file removed outside fails with No such file or directory" gone_within "$MNT/window/gone3.txt" 1
+	fi
 	request sync "$SCENARIO"
 	read="$(node_of read.txt Lookup)"
 	written="$(node_of write.txt Lookup)"
@@ -1583,8 +1614,8 @@ outside_rounds() {
 		await_file "$sig/truncated"
 		stop_background $holder
 		[[ -e "$sig/truncated" ]] || return 0
-		check "$kind: a process truncates a file it holds to the length a change outside left" test ! -s "$sig/truncate.out"
-		# the server leaves the length as it is, and the reply shows the change, whose revoke takes effect once the file is closed
+		# the server refuses to truncate a file changed outside since the process opened it, and the extension revokes the file
+		check "$kind: a process that truncates a file it holds to the length a change outside left gets Stale NFS file handle" grep -q "^truncate: Stale NFS file handle" "$sig/truncate.out"
 		sleep 0.5
 		check "$kind: cat then shows the new content" content_is "$MNT/truncated.txt" "version one"
 	fi
@@ -1596,13 +1627,13 @@ outside_rounds() {
 	unmount_volume "$SCENARIO-$kind-nosource" "$MNT"
 }
 
-# a writer's close that the vault refuses, since the file's ciphertext was changed in place with another header: the volume drops the file, so that it can be opened for writing again at once
+# a writer's close that fails, since its file was changed in place while it held it. The vault refuses it when the change has another header, also with the file's time restored. The server refuses it when the change moved the file's size or time, as in the cases of the same header and of a plain directory. The volume drops the file, so that it can be opened for writing again at once, and the change stays.
 conflict() {
-	local sig="$SCENARIO_DIR/sig" node
-	integer holder attempt offset
+	local sig="$SCENARIO_DIR/sig" node ciphertext
+	integer holder offset
 	BACKING="$SCENARIO_DIR/vault"
 	mkdir -p "$BACKING" "$sig"
-	prepare_vault_versions conflict other || return 0
+	prepare_vault_versions conflict other shared || return 0
 	# without a source of changes, only the failed close makes the extension revoke the file. macOS sends the refused write again once the file is revoked, and the server refuses it.
 	mount_volume "$SCENARIO" vault rw "$BACKING" "$MNT" nosource || return 0
 	holder_write "$MNT/conflict.txt" "$sig"
@@ -1610,23 +1641,49 @@ conflict() {
 	await_file "$sig/written" || return 0
 	node="$(node_of conflict.txt Lookup)"
 	offset=$(wc -c < "$PROGRAM_LOG")
-	# the ciphertext of another file, which has a header of its own
-	cat "$SCENARIO_DIR/other.txt.v1" > "$(cat "$SCENARIO_DIR/conflict.txt.ciphertext")"
+	ciphertext="$(cat "$SCENARIO_DIR/conflict.txt.ciphertext")"
+	touch -r "$ciphertext" "$sig/time"
+	# the ciphertext of another file, which has a header of its own. With its time restored, only the vault notices the change.
+	cat "$SCENARIO_DIR/other.txt.v1" > "$ciphertext"
+	touch -r "$sig/time" "$ciphertext"
 	# cryptofs warns as it refuses to save, and the server answers the write-back and the close with EIO
 	EXPECTED_WARNING="Refusing to save"
 	EXPECTED_FAILURE="WRITE returns EIO.|CLOSE returns EIO."
 	: > "$sig/go3"
-	# the writer ends without creating writer-closed, since its close fails
-	for attempt in {1..100}; do
-		kill -0 $holder 2> /dev/null || break
-		sleep 0.1
-	done
-	stop_background $holder
+	await_writer $holder
 	check "a writer's close that the vault refuses fails" grep -q "close: Input/output error" "$sig/writer.out"
 	check "the volume then forgets the file" forgotten_within "$node" $offset 2
 	check "the file is then opened for writing at once" append_to appended "$MNT/conflict.txt"
 	check "and holds the version written outside and what was appended" content_is "$MNT/conflict.txt" "version oneappended"
+	sig="$SCENARIO_DIR/sig-shared"
+	mkdir -p "$sig"
+	holder_write "$MNT/shared.txt" "$sig"
+	holder=$!
+	await_file "$sig/written" || return 0
+	# the ciphertext of the file's other version, which shares its header, as an edit in place on another device leaves it
+	cat "$SCENARIO_DIR/shared.txt.v1" > "$(cat "$SCENARIO_DIR/shared.txt.ciphertext")"
+	: > "$sig/go3"
+	await_writer $holder
+	check "the close of a writer whose file was changed in place to a version of the same header fails with Stale NFS file handle" grep -q "close: Stale NFS file handle" "$sig/writer.out"
 	unmount_volume "$SCENARIO" "$MNT"
+	mount_volume "$SCENARIO-again" vault rw "$BACKING" "$MNT" || return 0
+	check "and the vault holds that version, without what the writer wrote" content_is "$MNT/shared.txt" "version one"
+	unmount_volume "$SCENARIO-again" "$MNT"
+	BACKING="$SCENARIO_DIR/plain"
+	mkdir -p "$BACKING"
+	print -n "version two, which is longer" > "$BACKING/inplace.txt"
+	mount_volume "$SCENARIO-plain" plain rw "$BACKING" "$MNT" nosource || return 0
+	sig="$SCENARIO_DIR/sig-plain"
+	mkdir -p "$sig"
+	holder_write "$MNT/inplace.txt" "$sig"
+	holder=$!
+	await_file "$sig/written" || return 0
+	print -n "version one" > "$BACKING/inplace.txt"
+	: > "$sig/go3"
+	await_writer $holder
+	check "plain: the close of a writer whose file was changed in place fails with Stale NFS file handle" grep -q "close: Stale NFS file handle" "$sig/writer.out"
+	unmount_volume "$SCENARIO-plain" "$MNT"
+	check "plain: and after the unmount the file holds the change, without what the writer wrote" content_is "$BACKING/inplace.txt" "version one"
 }
 
 # a writable channel whose close fails, although nothing was written through it: the volume drops the file, so that it can be opened for writing again at once
@@ -1820,7 +1877,7 @@ holder_read() {
 	BACKGROUND_PIDS+=($!)
 }
 
-# holder_write <file> <signal directory>: opens the file for writing in the background, overwrites its start, and closes it once go3 exists
+# holder_write <file> <signal directory>: opens the file for writing in the background, overwrites its start, and closes it once go3 exists, looking up <file>.closing just before
 holder_write() {
 	/usr/bin/perl -e '
 		use Fcntl;
@@ -1829,7 +1886,9 @@ holder_write() {
 		sysopen(my $h, $f, O_WRONLY) or die "open: $!";
 		syswrite($h, "WRITER") == 6 or die "write: $!";
 		touch("written"); select(undef, undef, undef, 0.1) until -e "$d/go3";
-		close($h) or die "close: $!"; touch("writer-closed");
+		# marks the log of the program just before the close
+		lstat("$f.closing");
+		close($h) or die "close: $!";
 	' "$1" "$2" > "$2/writer.out" 2>&1 &
 	BACKGROUND_PIDS+=($!)
 }
@@ -1854,6 +1913,16 @@ holder_truncate() {
 stop_background() {
 	kill $1 2> /dev/null
 	BACKGROUND_PIDS=(${BACKGROUND_PIDS:#$1})
+}
+
+# await_writer <pid>: waits up to 10 s for a writer that holder_write started to end, and stops it
+await_writer() {
+	local attempt
+	for attempt in {1..100}; do
+		kill -0 $1 2> /dev/null || break
+		sleep 0.1
+	done
+	stop_background $1
 }
 
 # own_changes <directory>: writes, appends, changes the mode to one the file cannot have been created with under any umask, renames and removes

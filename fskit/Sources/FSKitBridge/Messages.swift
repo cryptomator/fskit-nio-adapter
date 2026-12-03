@@ -604,12 +604,14 @@ public struct CreateRequest: Request, Equatable {
 public struct CreateResponse: Message, Equatable {
 	public var attributes: Attributes
 	public var name: String
+	public var directoryAttributesBefore: Attributes
 	public var directoryAttributes: Attributes
 	public var freeSpace: FreeSpace
 
-	public init(attributes: Attributes, name: String, directoryAttributes: Attributes, freeSpace: FreeSpace) {
+	public init(attributes: Attributes, name: String, directoryAttributesBefore: Attributes, directoryAttributes: Attributes, freeSpace: FreeSpace) {
 		self.attributes = attributes
 		self.name = name
+		self.directoryAttributesBefore = directoryAttributesBefore
 		self.directoryAttributes = directoryAttributes
 		self.freeSpace = freeSpace
 	}
@@ -617,6 +619,7 @@ public struct CreateResponse: Message, Equatable {
 	public init(control: inout ByteReader, payload: Data) throws {
 		self.attributes = try Attributes(control: &control)
 		self.name = try control.readString()
+		self.directoryAttributesBefore = try Attributes(control: &control)
 		self.directoryAttributes = try Attributes(control: &control)
 		self.freeSpace = try FreeSpace(control: &control)
 	}
@@ -624,6 +627,7 @@ public struct CreateResponse: Message, Equatable {
 	public func encode(control: inout ByteWriter) {
 		attributes.encode(control: &control)
 		control.write(name)
+		directoryAttributesBefore.encode(control: &control)
 		directoryAttributes.encode(control: &control)
 		freeSpace.encode(control: &control)
 	}
@@ -660,23 +664,27 @@ public struct RemoveRequest: Request, Equatable {
 
 public struct RemoveResponse: Message, Equatable {
 	public var attributes: Attributes
+	public var directoryAttributesBefore: Attributes
 	public var directoryAttributes: Attributes
 	public var freeSpace: FreeSpace
 
-	public init(attributes: Attributes, directoryAttributes: Attributes, freeSpace: FreeSpace) {
+	public init(attributes: Attributes, directoryAttributesBefore: Attributes, directoryAttributes: Attributes, freeSpace: FreeSpace) {
 		self.attributes = attributes
+		self.directoryAttributesBefore = directoryAttributesBefore
 		self.directoryAttributes = directoryAttributes
 		self.freeSpace = freeSpace
 	}
 
 	public init(control: inout ByteReader, payload: Data) throws {
 		self.attributes = try Attributes(control: &control)
+		self.directoryAttributesBefore = try Attributes(control: &control)
 		self.directoryAttributes = try Attributes(control: &control)
 		self.freeSpace = try FreeSpace(control: &control)
 	}
 
 	public func encode(control: inout ByteWriter) {
 		attributes.encode(control: &control)
+		directoryAttributesBefore.encode(control: &control)
 		directoryAttributes.encode(control: &control)
 		freeSpace.encode(control: &control)
 	}
@@ -722,15 +730,19 @@ public struct RenameRequest: Request, Equatable {
 public struct RenameResponse: Message, Equatable {
 	public var name: String
 	public var attributes: Attributes
+	public var sourceDirectoryAttributesBefore: Attributes
 	public var sourceDirectoryAttributes: Attributes
+	public var destinationDirectoryAttributesBefore: Attributes
 	public var destinationDirectoryAttributes: Attributes
 	public var replacedAttributes: Attributes?
 	public var freeSpace: FreeSpace
 
-	public init(name: String, attributes: Attributes, sourceDirectoryAttributes: Attributes, destinationDirectoryAttributes: Attributes, replacedAttributes: Attributes?, freeSpace: FreeSpace) {
+	public init(name: String, attributes: Attributes, sourceDirectoryAttributesBefore: Attributes, sourceDirectoryAttributes: Attributes, destinationDirectoryAttributesBefore: Attributes, destinationDirectoryAttributes: Attributes, replacedAttributes: Attributes?, freeSpace: FreeSpace) {
 		self.name = name
 		self.attributes = attributes
+		self.sourceDirectoryAttributesBefore = sourceDirectoryAttributesBefore
 		self.sourceDirectoryAttributes = sourceDirectoryAttributes
+		self.destinationDirectoryAttributesBefore = destinationDirectoryAttributesBefore
 		self.destinationDirectoryAttributes = destinationDirectoryAttributes
 		self.replacedAttributes = replacedAttributes
 		self.freeSpace = freeSpace
@@ -739,7 +751,9 @@ public struct RenameResponse: Message, Equatable {
 	public init(control: inout ByteReader, payload: Data) throws {
 		self.name = try control.readString()
 		self.attributes = try Attributes(control: &control)
+		self.sourceDirectoryAttributesBefore = try Attributes(control: &control)
 		self.sourceDirectoryAttributes = try Attributes(control: &control)
+		self.destinationDirectoryAttributesBefore = try Attributes(control: &control)
 		self.destinationDirectoryAttributes = try Attributes(control: &control)
 		self.replacedAttributes = try control.readBool() ? Attributes(control: &control) : nil
 		self.freeSpace = try FreeSpace(control: &control)
@@ -748,7 +762,9 @@ public struct RenameResponse: Message, Equatable {
 	public func encode(control: inout ByteWriter) {
 		control.write(name)
 		attributes.encode(control: &control)
+		sourceDirectoryAttributesBefore.encode(control: &control)
 		sourceDirectoryAttributes.encode(control: &control)
+		destinationDirectoryAttributesBefore.encode(control: &control)
 		destinationDirectoryAttributes.encode(control: &control)
 		control.write(replacedAttributes != nil)
 		replacedAttributes?.encode(control: &control)
@@ -1049,12 +1065,14 @@ public struct SymlinkRequest: Request, Equatable {
 public struct SymlinkResponse: Message, Equatable {
 	public var attributes: Attributes
 	public var name: String
+	public var directoryAttributesBefore: Attributes
 	public var directoryAttributes: Attributes
 	public var freeSpace: FreeSpace
 
-	public init(attributes: Attributes, name: String, directoryAttributes: Attributes, freeSpace: FreeSpace) {
+	public init(attributes: Attributes, name: String, directoryAttributesBefore: Attributes, directoryAttributes: Attributes, freeSpace: FreeSpace) {
 		self.attributes = attributes
 		self.name = name
+		self.directoryAttributesBefore = directoryAttributesBefore
 		self.directoryAttributes = directoryAttributes
 		self.freeSpace = freeSpace
 	}
@@ -1062,6 +1080,7 @@ public struct SymlinkResponse: Message, Equatable {
 	public init(control: inout ByteReader, payload: Data) throws {
 		self.attributes = try Attributes(control: &control)
 		self.name = try control.readString()
+		self.directoryAttributesBefore = try Attributes(control: &control)
 		self.directoryAttributes = try Attributes(control: &control)
 		self.freeSpace = try FreeSpace(control: &control)
 	}
@@ -1069,6 +1088,7 @@ public struct SymlinkResponse: Message, Equatable {
 	public func encode(control: inout ByteWriter) {
 		attributes.encode(control: &control)
 		control.write(name)
+		directoryAttributesBefore.encode(control: &control)
 		directoryAttributes.encode(control: &control)
 		freeSpace.encode(control: &control)
 	}

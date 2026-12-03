@@ -108,6 +108,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -250,6 +251,19 @@ public class FileSystemOperationsTest {
 		} catch (IOException e) {
 			throw new IllegalStateException(e);
 		}
+	}
+
+	/**
+	 * @return The hook, made to run only once a channel opened from now on has written, since a write reads the attributes before it as well. Replaces {@code ops.channelWrapper}.
+	 */
+	private HookedOperations.Hook onceWritten(HookedOperations.Hook hook) {
+		AtomicBoolean written = new AtomicBoolean();
+		ops.channelWrapper = channel -> hooked(channel, Map.of(ChannelCall.WRITE, () -> written.set(true)));
+		return path -> {
+			if (written.get()) {
+				hook.run(path);
+			}
+		};
 	}
 
 	/**
@@ -753,6 +767,70 @@ public class FileSystemOperationsTest {
 			Assertions.assertEquals(ROOT, response.directoryAttributes().nodeId());
 			Assertions.assertTrue(response.freeSpace().usableBytes() > 0);
 			Assertions.assertEquals(response.attributes().nodeId(), lookup(ROOT, "new.txt").nodeId());
+		}
+
+		/**
+		 * Creates an entry in a directory outside the volume, and gives the directory a time no change through the volume gives it.
+		 */
+		private void changeOutside(Path directory, String name) throws IOException {
+			Files.writeString(directory.resolve(name), "");
+			Files.setLastModifiedTime(directory, FileTime.from(Instant.ofEpochSecond(1500000000)));
+		}
+
+		private static void assertFromBefore(long directory, Attributes before, Attributes after) {
+			Assertions.assertEquals(directory, before.nodeId());
+			Assertions.assertEquals(1500000000, before.modified().seconds());
+			Assertions.assertNotEquals(1500000000, after.modified().seconds());
+			Assertions.assertTrue(before.generation() < after.generation());
+		}
+
+		@Test
+		@DisplayName("a create, a symlink, a removal and a rename reply with the record of each directory they change from just before the change, which shows a change made outside ahead of it")
+		public void testDirectoryRecordsFromBeforeTheChange() throws IOException {
+			long directory = create(ROOT, "dir", NodeType.DIRECTORY).nodeId();
+
+			changeOutside(root.resolve("dir"), "one.txt");
+			CreateResponse created = ok(new CreateRequest(directory, "created.txt", NodeType.FILE, 0644), CreateResponse.class);
+			assertFromBefore(directory, created.directoryAttributesBefore(), created.directoryAttributes());
+
+			changeOutside(root.resolve("dir"), "two.txt");
+			SymlinkResponse linked = ok(new SymlinkRequest(directory, "link", "created.txt"), SymlinkResponse.class);
+			assertFromBefore(directory, linked.directoryAttributesBefore(), linked.directoryAttributes());
+
+			changeOutside(root.resolve("dir"), "three.txt");
+			RemoveResponse removed = ok(new RemoveRequest(created.attributes().nodeId(), directory, "created.txt"), RemoveResponse.class);
+			assertFromBefore(directory, removed.directoryAttributesBefore(), removed.directoryAttributes());
+
+			changeOutside(root.resolve("dir"), "four.txt");
+			changeOutside(root, "five.txt");
+			RenameResponse moved = ok(new RenameRequest(linked.attributes().nodeId(), directory, "link", ROOT, "link"), RenameResponse.class);
+			assertFromBefore(directory, moved.sourceDirectoryAttributesBefore(), moved.sourceDirectoryAttributes());
+			assertFromBefore(ROOT, moved.destinationDirectoryAttributesBefore(), moved.destinationDirectoryAttributes());
+		}
+
+		@Test
+		@DisplayName("a rename within one directory replies with the same record of it from before the change for its source and its destination")
+		public void testDirectoryRecordFromBeforeRenameWithinDirectory() throws IOException {
+			long file = create(ROOT, "old.txt", NodeType.FILE).nodeId();
+
+			RenameResponse response = ok(new RenameRequest(file, ROOT, "old.txt", ROOT, "new.txt"), RenameResponse.class);
+
+			Assertions.assertEquals(response.sourceDirectoryAttributesBefore(), response.destinationDirectoryAttributesBefore());
+		}
+
+		@Test
+		@DisplayName("a create in a directory whose attributes cannot be read before it fails, and creates nothing")
+		public void testCreateInUnreadableDirectory() throws IOException {
+			IOException failure = new IOException("backend gone");
+			ops.beforeReadingAttributes = _ -> {
+				throw failure;
+			};
+
+			assertStatus(Errno.EIO, new CreateRequest(ROOT, "new.txt", NodeType.FILE, 0644));
+
+			ops.beforeReadingAttributes = _ -> {};
+			Assertions.assertEquals(List.of(), backingNames());
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
 		}
 
 		@Test
@@ -1499,7 +1577,7 @@ public class FileSystemOperationsTest {
 		}
 
 		@Test
-		@DisplayName("a file whose ciphertext was changed in place while it was open, which the vault reports unchanged until it is closed, is reported again on its own once it is closed")
+		@DisplayName("a file whose ciphertext was changed in place while it was open, which the vault reports unchanged until it is closed, fails its close with ESTALE and is reported again on its own once it is closed")
 		public void testChangedCiphertextOfOpenFile() throws Exception {
 			SignaledSource source = serveWithSource();
 			Path versionOne = writeVersionsSharingHeader("version one", "version two, which is longer");
@@ -1512,7 +1590,7 @@ public class FileSystemOperationsTest {
 			Files.write(ciphertext, Files.readAllBytes(versionOne));
 			Attributes whileOpen = changes(source, true).attributes().stream().filter(record -> record.nodeId() == file).findFirst().orElseThrow();
 			Assertions.assertEquals(28, whileOpen.size());
-			ok(new CloseRequest(file, 0), CloseResponse.class);
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
 
 			ChangesResponse afterClose = changes(source, false);
 			Assertions.assertEquals(List.of(file), afterClose.attributes().stream().map(Attributes::nodeId).toList());
@@ -1575,11 +1653,11 @@ public class FileSystemOperationsTest {
 		}
 
 		/**
-		 * Replaces the ciphertext while the request opens the file again, and expects the request to fail with ESTALE and the replacement's bytes and time to stay as they were, also after the holder's close.
+		 * Replaces the ciphertext while the request opens the file again, and expects the request to fail with ESTALE and the replacement's bytes and time to stay as they were, also after the holder's close. The close of a holder with write mode fails with ESTALE as well, since its file changed.
 		 *
 		 * @param versionOne The ciphertext to replace it with, of the same header, since a header that differs would detach the open file by itself and could hide a regression of cryptofs's key check
 		 */
-		private void assertRefusedWhileCiphertextIsReplaced(long file, Path versionOne, Request widening) throws IOException {
+		private void assertRefusedWhileCiphertextIsReplaced(long file, Path versionOne, Request widening, boolean writable) throws IOException {
 			Path ciphertext = ciphertext("file.txt");
 			FileTime replaced = FileTime.from(Instant.ofEpochSecond(1500000000));
 			ops.beforeOpeningChannel = onlyAt(vault.getPath("/file.txt"), _ -> {
@@ -1591,7 +1669,11 @@ public class FileSystemOperationsTest {
 
 			Assertions.assertEquals(replaced, Files.getLastModifiedTime(ciphertext));
 			Assertions.assertArrayEquals(Files.readAllBytes(versionOne), Files.readAllBytes(ciphertext));
-			ok(new CloseRequest(file, 0), CloseResponse.class);
+			if (writable) {
+				assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+			} else {
+				ok(new CloseRequest(file, 0), CloseResponse.class);
+			}
 			Assertions.assertEquals(replaced, Files.getLastModifiedTime(ciphertext));
 			Assertions.assertArrayEquals(Files.readAllBytes(versionOne), Files.readAllBytes(ciphertext));
 			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
@@ -1605,7 +1687,7 @@ public class FileSystemOperationsTest {
 			ok(new OpenRequest(file, READ), OpenResponse.class);
 			read(file, 0, CHUNK);
 
-			assertRefusedWhileCiphertextIsReplaced(file, versionOne, new OpenRequest(file, WRITE));
+			assertRefusedWhileCiphertextIsReplaced(file, versionOne, new OpenRequest(file, WRITE), false);
 		}
 
 		@Test
@@ -1616,11 +1698,11 @@ public class FileSystemOperationsTest {
 			ok(new OpenRequest(file, WRITE), OpenResponse.class);
 			write(file, 0, "written");
 
-			assertRefusedWhileCiphertextIsReplaced(file, versionOne, new ReadRequest(file, 0, 4));
+			assertRefusedWhileCiphertextIsReplaced(file, versionOne, new ReadRequest(file, 0, 4), true);
 		}
 
 		@Test
-		@DisplayName("a file whose ciphertext was replaced while it is open for writing refuses a read with ESTALE, and leaves the replacement's ciphertext and time as they are, also after its close")
+		@DisplayName("a file whose ciphertext was replaced while it is open for writing refuses a read and a write with ESTALE, and leaves the replacement's ciphertext and time as they are, also after its close")
 		public void testReadAfterCiphertextReplaced() throws IOException {
 			Path versionOne = writeVersions();
 			long file = lookup(ROOT, "file.txt").nodeId();
@@ -1635,10 +1717,147 @@ public class FileSystemOperationsTest {
 
 			Assertions.assertEquals(replaced, Files.getLastModifiedTime(ciphertext));
 			Assertions.assertArrayEquals(Files.readAllBytes(versionOne), Files.readAllBytes(ciphertext));
-			write(file, 7, " more");
-			ok(new CloseRequest(file, 0), CloseResponse.class);
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 7, ByteBuffer.wrap(" more".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
 			Assertions.assertEquals(replaced, Files.getLastModifiedTime(ciphertext));
 			Assertions.assertArrayEquals(Files.readAllBytes(versionOne), Files.readAllBytes(ciphertext));
+		}
+
+		@Test
+		@DisplayName("a file whose ciphertext was changed in place to a version of the same header while it was open refuses the write-back of a page with ESTALE, which leaves the new version as it is")
+		public void testWriteBackAfterChangeInPlaceSharingHeader() throws IOException {
+			Path versionOne = writeVersionsSharingHeader("version one, which is longer", "version two");
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			read(file, 0, 100);
+			Files.write(ciphertext("file.txt"), Files.readAllBytes(versionOne));
+
+			// the kernel writes back a page it cached before the change, with what the process wrote in it
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("VERsion two".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+
+			Assertions.assertEquals("version one, which is longer", Files.readString(vault.getPath("/file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("the volume's own writes, syncs, truncations, renames and changes of time, also through a temporary writer, leave a file in a vault writable")
+		public void testOwnChangesKeepFileWritable() throws IOException {
+			Files.writeString(vault.getPath("/file.txt"), "0123456789");
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "ab");
+			ok(new SyncRequest(), SyncResponse.class);
+			write(file, 10, "cd");
+			ok(new SetattrRequest(file, Messages.ATTRIBUTE_MODIFIED, 0, 0, EPOCH, new Timestamp(1600000000, 0)), SetattrResponse.class);
+			write(file, 2, "ef");
+			ok(new RenameRequest(file, ROOT, "file.txt", ROOT, "renamed.txt"), RenameResponse.class);
+			ok(new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 8, 0, EPOCH, EPOCH), SetattrResponse.class);
+			ok(new SyncRequest(), SyncResponse.class);
+			write(file, 6, "gh");
+			ok(new CloseRequest(file, 0), CloseResponse.class);
+			// a truncation of a file open for reading goes through a temporary writer
+			ok(new OpenRequest(file, READ), OpenResponse.class);
+			ok(new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 6, 0, EPOCH, EPOCH), SetattrResponse.class);
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 6, "ij");
+			ok(new CloseRequest(file, 0), CloseResponse.class);
+
+			Assertions.assertEquals("abef45ij", Files.readString(vault.getPath("/renamed.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a file whose ciphertext was changed in place, in a chunk it did not write to, while it held unsaved data refuses a write with ESTALE after a sync saved that data")
+		public void testWriteAfterSyncOfFileChangedInPlace() throws IOException {
+			Path versionOne = writeVersionsSharingHeader("a".repeat(2 * CHUNK), "a".repeat(CHUNK) + "b".repeat(CHUNK));
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "V");
+			spliceSecondChunk(versionOne);
+
+			// saving the data makes cryptofs take the time of the changed ciphertext for its own
+			ok(new SyncRequest(), SyncResponse.class);
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, CHUNK, ByteBuffer.wrap("c".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a file open for writing alone whose ciphertext was changed in place, in a chunk it did not write to, refuses a read that would widen its channel, and a write, with ESTALE")
+		public void testWriteAfterWidenOfFileChangedInPlace() throws IOException {
+			Path versionOne = writeVersionsSharingHeader("a".repeat(2 * CHUNK), "a".repeat(CHUNK) + "b".repeat(CHUNK));
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "V");
+			spliceSecondChunk(versionOne);
+
+			// closing the narrower channel would save its data, after which cryptofs takes the time of the changed ciphertext for its own
+			assertStatus(Errno.ESTALE, new ReadRequest(file, 0, 4));
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, CHUNK, ByteBuffer.wrap("c".getBytes(StandardCharsets.UTF_8))));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		/**
+		 * Puts the second chunk of another version of {@code file.txt} into its ciphertext, which the vault does not notice when it saves the first. A ciphertext chunk adds a nonce and a tag of 28 bytes.
+		 */
+		private void spliceSecondChunk(Path otherVersion) throws IOException {
+			Path ciphertext = ciphertext("file.txt");
+			byte[] changed = Files.readAllBytes(ciphertext);
+			byte[] other = Files.readAllBytes(otherVersion);
+			int chunk = CHUNK + 28;
+			System.arraycopy(other, other.length - chunk, changed, changed.length - chunk, chunk);
+			Files.write(ciphertext, changed);
+		}
+
+		@Test
+		@DisplayName("a file in a vault open for writing whose directory was renamed through another use of the vault refuses a write with ENOENT, which leaves it as it is")
+		public void testWriteAfterDirectoryRenamedOutside() throws IOException {
+			Files.createDirectory(vault.getPath("/d"));
+			Files.writeString(vault.getPath("/d/file.txt"), "0123456789");
+			long held = lookup(lookup(ROOT, "d").nodeId(), "file.txt").nodeId();
+			ok(new OpenRequest(held, READ | WRITE), OpenResponse.class);
+			write(held, 0, "ab");
+			Files.move(vault.getPath("/d"), vault.getPath("/e"));
+
+			assertStatus(Errno.ENOENT, new WriteRequest(held, 2, ByteBuffer.wrap("cd".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ab23456789", Files.readString(vault.getPath("/e/file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a file in a vault open for writing that a directory replaced outside refuses a change of its modification time with ESTALE, which leaves the directory's time as it is")
+		public void testSetModifiedAfterReplacementByDirectory() throws IOException {
+			Files.writeString(vault.getPath("/file.txt"), "0123456789");
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			Files.move(vault.getPath("/file.txt"), vault.getPath("/original.txt"));
+			Files.createDirectory(vault.getPath("/file.txt"));
+			FileTime directoryTime = Files.getLastModifiedTime(vault.getPath("/file.txt"));
+
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_MODIFIED, 0, 0, EPOCH, new Timestamp(1600000000, 0)));
+
+			Assertions.assertEquals(directoryTime, Files.getLastModifiedTime(vault.getPath("/file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a file whose ciphertext was changed in place to a version of the same header while it was open refuses a truncation with ESTALE, which leaves the new version as it is")
+		public void testTruncateAfterChangeInPlaceSharingHeader() throws IOException {
+			Path versionOne = writeVersionsSharingHeader("version one, which is longer", "version two");
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			read(file, 0, 100);
+			Files.write(ciphertext("file.txt"), Files.readAllBytes(versionOne));
+
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 11, 0, EPOCH, EPOCH));
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+
+			Assertions.assertEquals("version one, which is longer", Files.readString(vault.getPath("/file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
 		}
 
 		@Test
@@ -1649,7 +1868,10 @@ public class FileSystemOperationsTest {
 			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
 			read(file, 0, 100);
 			Path ciphertext = ciphertext("file.txt");
+			FileTime before = Files.getLastModifiedTime(ciphertext);
 			Files.write(ciphertext, Files.readAllBytes(versionOne));
+			// with its time restored, only the vault notices the change
+			Files.setLastModifiedTime(ciphertext, before);
 
 			// the kernel writes back its cached page, and cryptofs refuses that write and the close that follows
 			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("again".getBytes(StandardCharsets.UTF_8))));
@@ -1669,7 +1891,10 @@ public class FileSystemOperationsTest {
 			ok(new OpenRequest(file, WRITE), OpenResponse.class);
 			write(file, 0, "written");
 			Path ciphertext = ciphertext("file.txt");
+			FileTime before = Files.getLastModifiedTime(ciphertext);
 			Files.write(ciphertext, Files.readAllBytes(versionOne));
+			// with its time restored, only the vault notices the change
+			Files.setLastModifiedTime(ciphertext, before);
 
 			// the read widens the channel, and cryptofs refuses to save the written data over the change when the narrower channel closes
 			assertStatus(Errno.EIO, new ReadRequest(file, 0, 4));
@@ -1689,7 +1914,11 @@ public class FileSystemOperationsTest {
 			long file = lookup(ROOT, "file.txt").nodeId();
 			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
 			read(file, 0, 100);
-			Files.write(ciphertext("file.txt"), Files.readAllBytes(versionOne));
+			Path ciphertext = ciphertext("file.txt");
+			FileTime before = Files.getLastModifiedTime(ciphertext);
+			Files.write(ciphertext, Files.readAllBytes(versionOne));
+			// with its time restored, only the vault notices the change
+			Files.setLastModifiedTime(ciphertext, before);
 			changes(source, true);
 			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("again".getBytes(StandardCharsets.UTF_8))));
 			assertStatus(Errno.EIO, new CloseRequest(file, 0));
@@ -1707,7 +1936,11 @@ public class FileSystemOperationsTest {
 			long file = lookup(ROOT, "file.txt").nodeId();
 			ok(new OpenRequest(file, WRITE), OpenResponse.class);
 			write(file, 0, "written");
-			Files.write(ciphertext("file.txt"), Files.readAllBytes(versionOne));
+			Path ciphertext = ciphertext("file.txt");
+			FileTime before = Files.getLastModifiedTime(ciphertext);
+			Files.write(ciphertext, Files.readAllBytes(versionOne));
+			// with its time restored, only the vault notices the change
+			Files.setLastModifiedTime(ciphertext, before);
 			changes(source, true);
 			assertStatus(Errno.EIO, new ReadRequest(file, 0, 4));
 
@@ -2306,7 +2539,7 @@ public class FileSystemOperationsTest {
 		}
 
 		@Test
-		@DisplayName("a file replaced outside while it is open for writing refuses a read with ESTALE, and keeps writing to the file it was opened on")
+		@DisplayName("a file replaced outside while it is open for writing refuses a read and a write with ESTALE, and leaves the file it was opened on and the replacement as they are")
 		public void testReadAfterReplacementOutside() throws IOException {
 			ok(new OpenRequest(file, WRITE), OpenResponse.class);
 			write(file, 0, "xy");
@@ -2315,10 +2548,10 @@ public class FileSystemOperationsTest {
 			FileTime replaced = Files.getLastModifiedTime(root.resolve("file.txt"));
 
 			assertStatus(Errno.ESTALE, new ReadRequest(file, 0, 4));
-			write(file, 2, "zw");
-			ok(new CloseRequest(file, 0), CloseResponse.class);
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 2, ByteBuffer.wrap("zw".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
 
-			Assertions.assertEquals("xyzw456789", Files.readString(original));
+			Assertions.assertEquals("xy23456789", Files.readString(original));
 			Assertions.assertEquals(1, ops.openedChannels.size());
 			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
 			Assertions.assertEquals(replaced, Files.getLastModifiedTime(root.resolve("file.txt")));
@@ -2335,6 +2568,503 @@ public class FileSystemOperationsTest {
 			Assertions.assertEquals(1, ops.openedChannels.size());
 			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
 			Assertions.assertEquals("0123456789", read(file, 0, 10));
+		}
+
+		@Test
+		@DisplayName("a file replaced outside while it is open for writing refuses a truncation to the size it has with ESTALE and leaves the replacement as it is")
+		public void testTruncateWhileWritingAfterReplacementOutside() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			replaceOutside();
+
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 10, 0, EPOCH, EPOCH));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		/**
+		 * Changes the file in place outside the volume, to content of the same size and a time no change through the volume gives it.
+		 */
+		private void changeInPlaceOutside() throws IOException {
+			Files.writeString(root.resolve("file.txt"), "ABCDEFGHIJ");
+			Files.setLastModifiedTime(root.resolve("file.txt"), FileTime.from(Instant.ofEpochSecond(1500000000)));
+		}
+
+		@Test
+		@DisplayName("a file changed in place outside while it is open for writing refuses a write with ESTALE, and then every write, truncation and reopen for writing until it is forgotten, which leaves the change as it is")
+		public void testWriteAfterChangeInPlaceOutside() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			changeInPlaceOutside();
+
+			// the kernel writes back a page it cached before the change
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy2345".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 8, ByteBuffer.wrap("zw".getBytes(StandardCharsets.UTF_8))));
+			// so that the extension revokes the item, which ends the refusal
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 4, 0, EPOCH, EPOCH));
+			assertStatus(Errno.ESTALE, new OpenRequest(file, WRITE));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+			ok(new ForgetRequest(file, 1), ForgetResponse.class);
+			long again = lookup(ROOT, "file.txt").nodeId();
+			write(again, 0, "ab");
+			Assertions.assertEquals("abCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file open for writing alone that was changed in place outside refuses a read that would widen its channel, and a write, with ESTALE")
+		public void testWriteAfterChangeInPlaceOutsideAndWiden() throws IOException {
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			changeInPlaceOutside();
+
+			// closing the narrower channel would save what it holds
+			assertStatus(Errno.ESTALE, new ReadRequest(file, 0, 4));
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file changed in place outside while it is open for writing applies a change of its mode and of its access time, and refuses one of its modification time with ESTALE")
+		public void testSetattrAfterChangeInPlaceOutside() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			changeInPlaceOutside();
+
+			Assertions.assertEquals(Messages.ATTRIBUTE_MODE, ok(new SetattrRequest(file, Messages.ATTRIBUTE_MODE, 0, 0700, EPOCH, EPOCH), SetattrResponse.class).applied());
+			Assertions.assertEquals(Messages.ATTRIBUTE_ACCESSED, ok(new SetattrRequest(file, Messages.ATTRIBUTE_ACCESSED, 0, 0, new Timestamp(1600000000, 0), EPOCH), SetattrResponse.class).applied());
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_MODIFIED, 0, 0, EPOCH, new Timestamp(1600000000, 0)));
+
+			Assertions.assertEquals(FileTime.from(Instant.ofEpochSecond(1500000000)), Files.getLastModifiedTime(root.resolve("file.txt")));
+		}
+
+		@ParameterizedTest(name = "written first: {0}")
+		@DisplayName("a file created through the volume and changed in place outside refuses a write with ESTALE")
+		@ValueSource(booleans = {false, true})
+		public void testWriteToCreatedFileAfterChangeInPlaceOutside(boolean writtenFirst) throws IOException {
+			long created = create(ROOT, "created.txt", NodeType.FILE).nodeId();
+			if (writtenFirst) {
+				write(created, 0, "ab");
+			}
+			Files.writeString(root.resolve("created.txt"), "outside");
+
+			assertStatus(Errno.ESTALE, new WriteRequest(created, 2, ByteBuffer.wrap("cd".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("outside", Files.readString(root.resolve("created.txt")));
+		}
+
+		@ParameterizedTest(name = "reading: {0}")
+		@DisplayName("a file whose channel a read or a write opened without an open refuses a write with ESTALE after a change in place outside")
+		@ValueSource(booleans = {false, true})
+		public void testWriteAfterLazyOpenAndChangeInPlaceOutside(boolean reading) throws IOException {
+			if (reading) {
+				Assertions.assertEquals("0123", read(file, 0, 4));
+			} else {
+				write(file, 0, "xy");
+			}
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file changed in place outside while it is open for writing refuses a write with ESTALE also after another open with the modes it has")
+		public void testWriteAfterChangeInPlaceOutsideAndReopen() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			changeInPlaceOutside();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("an open of a directory leaves it out of the check for changes outside, so its time is set after an entry was created in it outside")
+		public void testSetModifiedOfOpenedDirectoryAfterChangeOutside() throws IOException {
+			Files.createDirectory(root.resolve("d"));
+			long directory = lookup(ROOT, "d").nodeId();
+			ok(new OpenRequest(directory, READ), OpenResponse.class);
+			backing("d/new.txt", "");
+
+			ok(new SetattrRequest(directory, Messages.ATTRIBUTE_MODIFIED, 0, 0, EPOCH, new Timestamp(1600000000, 0)), SetattrResponse.class);
+
+			Assertions.assertEquals(FileTime.from(Instant.ofEpochSecond(1600000000)), Files.getLastModifiedTime(root.resolve("d")));
+		}
+
+		@Test
+		@DisplayName("the volume's own writes, syncs, truncations, renames and changes of mode and time leave a file open for writing writable")
+		public void testOwnChangesKeepFileWritable() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "ab");
+			write(file, 10, "cd");
+			ok(new SyncRequest(), SyncResponse.class);
+			ok(new SetattrRequest(file, Messages.ATTRIBUTE_MODE, 0, 0700, EPOCH, EPOCH), SetattrResponse.class);
+			ok(new SetattrRequest(file, Messages.ATTRIBUTE_ACCESSED | Messages.ATTRIBUTE_MODIFIED, 0, 0, new Timestamp(1600000000, 0), new Timestamp(1600000000, 0)), SetattrResponse.class);
+			write(file, 2, "ef");
+			ok(new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 8, 0, EPOCH, EPOCH), SetattrResponse.class);
+			ok(new RenameRequest(file, ROOT, "file.txt", ROOT, "renamed.txt"), RenameResponse.class);
+			write(file, 6, "gh");
+			ok(new CloseRequest(file, 0), CloseResponse.class);
+
+			Assertions.assertEquals("abef45gh", Files.readString(root.resolve("renamed.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a write fails when the file's attributes cannot be read before it, and the file is still checked for a change outside afterwards")
+		public void testWriteWhenAttributesUnreadable() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			IOException failure = new IOException("backend gone");
+			ops.beforeReadingAttributes = _ -> {
+				throw failure;
+			};
+			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+			ops.beforeReadingAttributes = _ -> {};
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
+		}
+
+		@ParameterizedTest(name = "attribute {0}")
+		@DisplayName("a file open for writing whose size or modification time the volume set refuses a write with ESTALE after a change in place outside")
+		@ValueSource(ints = {Messages.ATTRIBUTE_SIZE, Messages.ATTRIBUTE_MODIFIED})
+		public void testWriteAfterOwnSetattrAndChangeInPlaceOutside(int attribute) throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			ok(new SetattrRequest(file, attribute, 8, 0, EPOCH, new Timestamp(1600000000, 0)), SetattrResponse.class);
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file open for writing whose modification time could not be set refuses a write with ESTALE after a change in place outside")
+		public void testWriteAfterFailedSetattrAndChangeInPlaceOutside() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			ops.beforeSettingTimes = path -> {
+				throw new AccessDeniedException(path.toString());
+			};
+			assertStatus(Errno.EACCES, new SetattrRequest(file, Messages.ATTRIBUTE_MODIFIED, 0, 0, EPOCH, new Timestamp(1600000000, 0)));
+			ops.beforeSettingTimes = _ -> {};
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file open for writing that was changed in place outside to another size, with its time set back, refuses a write with ESTALE")
+		public void testWriteAfterChangeOfSizeOutside() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			FileTime time = Files.getLastModifiedTime(root.resolve("file.txt"));
+			Files.writeString(root.resolve("file.txt"), "ABCDEFGHIJKL");
+			Files.setLastModifiedTime(root.resolve("file.txt"), time);
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJKL", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file open for reading that was changed in place outside refuses a truncation with ESTALE")
+		public void testTruncateWhileReadingAfterChangeInPlaceOutside() throws IOException {
+			ok(new OpenRequest(file, READ), OpenResponse.class);
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 4, 0, EPOCH, EPOCH));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file that was written, closed and changed outside is written once it is opened for writing again")
+		public void testWriteAfterReopenOfFileChangedOutside() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			ok(new CloseRequest(file, 0), CloseResponse.class);
+			changeInPlaceOutside();
+
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "ab");
+
+			Assertions.assertEquals("abCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@ParameterizedTest(name = "changed meanwhile: {0}")
+		@DisplayName("a file open for writing whose directory was renamed outside refuses a write and fails a sync with ENOENT, which leaves it as it is, and is written once its path names it again unless it was changed meanwhile")
+		@ValueSource(booleans = {false, true})
+		public void testWriteAfterDirectoryRenamedOutside(boolean changedMeanwhile) throws IOException {
+			Files.createDirectory(root.resolve("d"));
+			backing("d/file.txt", "0123456789");
+			long held = lookup(lookup(ROOT, "d").nodeId(), "file.txt").nodeId();
+			ok(new OpenRequest(held, READ | WRITE), OpenResponse.class);
+			write(held, 0, "ab");
+			Files.move(root.resolve("d"), root.resolve("e"));
+
+			// the file may have been changed at its new path
+			assertStatus(Errno.ENOENT, new WriteRequest(held, 2, ByteBuffer.wrap("cd".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ENOENT, new SyncRequest());
+			Assertions.assertEquals("ab23456789", Files.readString(root.resolve("e/file.txt")));
+
+			if (changedMeanwhile) {
+				Files.writeString(root.resolve("e/file.txt"), "ABCDEFGHIJKL");
+			}
+			Files.move(root.resolve("e"), root.resolve("d"));
+			if (changedMeanwhile) {
+				assertStatus(Errno.ESTALE, new WriteRequest(held, 2, ByteBuffer.wrap("cd".getBytes(StandardCharsets.UTF_8))));
+				Assertions.assertEquals("ABCDEFGHIJKL", Files.readString(root.resolve("d/file.txt")));
+			} else {
+				write(held, 2, "cd");
+				Assertions.assertEquals("abcd456789", Files.readString(root.resolve("d/file.txt")));
+			}
+		}
+
+		@Test
+		@DisplayName("a file open for writing whose directory was renamed outside fails its close with ESTALE, since the close saves what it holds")
+		public void testCloseAfterDirectoryRenamedOutside() throws IOException {
+			Files.createDirectory(root.resolve("d"));
+			backing("d/file.txt", "0123456789");
+			long held = lookup(lookup(ROOT, "d").nodeId(), "file.txt").nodeId();
+			ok(new OpenRequest(held, READ | WRITE), OpenResponse.class);
+			write(held, 0, "ab");
+			Files.move(root.resolve("d"), root.resolve("e"));
+
+			assertStatus(Errno.ESTALE, new CloseRequest(held, 0));
+
+			Assertions.assertEquals("ab23456789", Files.readString(root.resolve("e/file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file open for writing whose write failed refuses a later write with ESTALE after a change in place outside")
+		public void testWriteAfterFailedWriteAndChangeInPlaceOutside() throws IOException {
+			UncheckedIOException failure = new UncheckedIOException(new IOException("disk on fire"));
+			ops.channelWrapper = channel -> hooked(channel, Map.of(ChannelCall.WRITE, () -> {
+				throw failure;
+			}));
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			ops.channelWrapper = UnaryOperator.identity();
+			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a file open for writing that was replaced outside while a write to it failed refuses a change of its modification time with ESTALE, which leaves the replacement's time as it is")
+		public void testSetModifiedAfterFailedWriteAndReplacementOutside() throws IOException {
+			UncheckedIOException failure = new UncheckedIOException(new IOException("disk on fire"));
+			ops.channelWrapper = channel -> hooked(channel, Map.of(ChannelCall.WRITE, () -> {
+				try {
+					replaceOutside();
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+				throw failure;
+			}));
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			ops.channelWrapper = UnaryOperator.identity();
+			assertStatus(Errno.EIO, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+			FileTime replaced = Files.getLastModifiedTime(root.resolve("file.txt"));
+
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_MODIFIED, 0, 0, EPOCH, new Timestamp(1600000000, 0)));
+
+			Assertions.assertEquals(replaced, Files.getLastModifiedTime(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
+		}
+
+		@Test
+		@DisplayName("a file open for writing whose expansion failed part way is written afterwards")
+		public void testWriteAfterPartlyFailedExpansion() throws IOException {
+			UncheckedIOException failure = new UncheckedIOException(new IOException("disk full"));
+			AtomicInteger writes = new AtomicInteger();
+			ops.channelWrapper = channel -> hooked(channel, Map.of(ChannelCall.WRITE, () -> {
+				if (writes.incrementAndGet() == 2) {
+					throw failure;
+				}
+			}));
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			ops.channelWrapper = UnaryOperator.identity();
+			assertStatus(Errno.EIO, new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 10000, 0, EPOCH, EPOCH));
+			Assertions.assertTrue(Files.size(root.resolve("file.txt")) > 10);
+
+			write(file, 0, "xy");
+
+			Assertions.assertEquals("xy23456789", Files.readString(root.resolve("file.txt")).substring(0, 10));
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
+		}
+
+		@ParameterizedTest(name = "{0}, unchecked: {1}")
+		@DisplayName("a file open for writing whose attributes cannot be read before a sync or a reopen would save what its channel holds fails that request, and is written once they can be read again")
+		@CsvSource({"sync, false", "sync, true", "reopen, false", "reopen, true"})
+		public void testSaveWhenAttributesUnreadable(String save, boolean unchecked) throws IOException {
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			IOException failure = new IOException("backend gone");
+			Exception thrown = unchecked ? new UncheckedIOException(failure) : failure;
+			ops.beforeReadingAttributes = _ -> {
+				if (unchecked) {
+					throw (UncheckedIOException) thrown;
+				}
+				throw failure;
+			};
+			assertStatus(Errno.EIO, save.equals("sync") ? new SyncRequest() : new ReadRequest(file, 0, 4));
+			ops.beforeReadingAttributes = _ -> {};
+
+			write(file, 2, "ab");
+
+			Assertions.assertEquals("xyab456789", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(thrown), ops.unexpectedFailures);
+		}
+
+		@ParameterizedTest(name = "unchecked: {0}")
+		@DisplayName("a sync that cannot read the attributes of one file open for writing forces the other channels, and not that file's")
+		@ValueSource(booleans = {false, true})
+		public void testSyncWhenOneFileUnreadable(boolean unchecked) throws IOException {
+			backing("other.txt", "");
+			long other = lookup(ROOT, "other.txt").nodeId();
+			FileChannel unreadable = Mockito.mock(FileChannel.class);
+			FileChannel readable = Mockito.mock(FileChannel.class);
+			ops.channelWrapper = _ -> unreadable;
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			ops.channelWrapper = _ -> readable;
+			ok(new OpenRequest(other, WRITE), OpenResponse.class);
+			IOException failure = new IOException("backend gone");
+			ops.beforeReadingAttributes = onlyAt(root.resolve("file.txt"), _ -> {
+				if (unchecked) {
+					throw new UncheckedIOException(failure);
+				}
+				throw failure;
+			});
+
+			assertStatus(Errno.EIO, new SyncRequest());
+
+			Mockito.verify(unreadable, Mockito.never()).force(Mockito.anyBoolean());
+			Mockito.verify(readable).force(false);
+		}
+
+		@ParameterizedTest(name = "unchecked: {0}")
+		@DisplayName("a file open for writing whose attributes cannot be read before its close saves what its channel holds fails the close with ESTALE and refuses later writes")
+		@ValueSource(booleans = {false, true})
+		public void testCloseWhenAttributesUnreadable(boolean unchecked) throws IOException {
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			IOException failure = new IOException("backend gone");
+			ops.beforeReadingAttributes = _ -> {
+				if (unchecked) {
+					throw new UncheckedIOException(failure);
+				}
+				throw failure;
+			};
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+			ops.beforeReadingAttributes = _ -> {};
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 2, ByteBuffer.wrap("ab".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("xy23456789", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a read that opened a channel but could not read the attributes after it leaves the file checked for a change outside once it is read again")
+		public void testWriteAfterLazyReadWhoseAttributesFailed() throws IOException {
+			IOException failure = new IOException("backend gone");
+			ops.afterReadingAttributes = _ -> {
+				throw failure;
+			};
+			assertStatus(Errno.EIO, new ReadRequest(file, 0, 4));
+			ops.afterReadingAttributes = _ -> {};
+			Assertions.assertEquals("0123", read(file, 0, 4));
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(failure), ops.unexpectedFailures);
+		}
+
+		/**
+		 * Opens the file for reading and writing and writes the content at its start, while the attributes cannot be read after the data is written.
+		 */
+		private void writeWithoutReadingBack(String content) {
+			ops.afterReadingAttributes = onceWritten(_ -> {
+				throw new IOException("backend gone");
+			});
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, content);
+			ops.afterReadingAttributes = _ -> {};
+		}
+
+		@Test
+		@DisplayName("a file open for writing whose attributes could not be read after a write refuses the next write with ENOENT once it is moved outside")
+		public void testWriteAfterUnreadWriteAndMoveOutside() throws IOException {
+			writeWithoutReadingBack("xy");
+			Files.move(root.resolve("file.txt"), root.resolve("moved.txt"));
+
+			assertStatus(Errno.ENOENT, new WriteRequest(file, 2, ByteBuffer.wrap("ab".getBytes(StandardCharsets.UTF_8))));
+			assertStatus(Errno.ENOENT, new SetattrRequest(file, Messages.ATTRIBUTE_SIZE, 4, 0, EPOCH, EPOCH));
+
+			Assertions.assertEquals("xy23456789", Files.readString(root.resolve("moved.txt")));
+		}
+
+		@Test
+		@DisplayName("a file open for writing whose attributes could not be read after a write fails a sync with ENOENT and its close with ESTALE once it is moved outside")
+		public void testSaveAfterUnreadWriteAndMoveOutside() throws IOException {
+			writeWithoutReadingBack("xy");
+			Files.move(root.resolve("file.txt"), root.resolve("moved.txt"));
+
+			assertStatus(Errno.ENOENT, new SyncRequest());
+			assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+		}
+
+		@Test
+		@DisplayName("a file open for writing alone that lost writes refuses a read that would widen its channel with ESTALE also once it is moved outside")
+		public void testWidenAfterLostWritesAndMoveOutside() throws IOException {
+			ok(new OpenRequest(file, WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			changeInPlaceOutside();
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+			Files.move(root.resolve("file.txt"), root.resolve("moved.txt"));
+
+			assertStatus(Errno.ESTALE, new ReadRequest(file, 0, 4));
+		}
+
+		@Test
+		@DisplayName("a file open for writing whose attributes could not be read after a write, and that a change of its access time read again, refuses a write with ESTALE after a change in place outside")
+		public void testWriteAfterUnreadWriteAndSetattr() throws IOException {
+			writeWithoutReadingBack("xy");
+			ok(new SetattrRequest(file, Messages.ATTRIBUTE_ACCESSED, 0, 0, new Timestamp(1600000000, 0), EPOCH), SetattrResponse.class);
+			changeInPlaceOutside();
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("a file open for writing that a directory replaced outside refuses a change of its modification time with ESTALE, which leaves the directory's time as it is")
+		public void testSetModifiedAfterReplacementByDirectory() throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			Files.move(root.resolve("file.txt"), root.resolve("original.txt"));
+			Files.createDirectory(root.resolve("file.txt"));
+			FileTime directoryTime = Files.getLastModifiedTime(root.resolve("file.txt"));
+			Assertions.assertEquals(NodeType.DIRECTORY, getattr(file).type());
+
+			assertStatus(Errno.ESTALE, new SetattrRequest(file, Messages.ATTRIBUTE_MODIFIED, 0, 0, EPOCH, new Timestamp(1600000000, 0)));
+
+			Assertions.assertEquals(directoryTime, Files.getLastModifiedTime(root.resolve("file.txt")));
 		}
 
 		@Test
@@ -3682,9 +4412,9 @@ public class FileSystemOperationsTest {
 		public void testWrite(boolean unchecked) throws IOException {
 			backing("file.txt", "0123456789");
 			Attributes last = lookup(ROOT, "file.txt");
-			HookedOperations.Hook hook = unchecked ? _ -> {
+			HookedOperations.Hook hook = onceWritten(unchecked ? _ -> {
 				throw new UncheckedIOException(failure);
-			} : failing;
+			} : failing);
 			ops.beforeReadingAttributes = hook;
 			ops.beforeReadingUsableSpace = hook;
 
@@ -3703,7 +4433,7 @@ public class FileSystemOperationsTest {
 		public void testWriteWithinFile() throws IOException {
 			backing("file.txt", "0123456789");
 			long file = lookup(ROOT, "file.txt").nodeId();
-			ops.beforeReadingAttributes = failing;
+			ops.beforeReadingAttributes = onceWritten(failing);
 
 			Assertions.assertEquals(10, write(file, 2, "ab").attributes().size());
 		}
@@ -3738,8 +4468,11 @@ public class FileSystemOperationsTest {
 		@Test
 		@DisplayName("a create still succeeds, with the type and mode it established")
 		public void testCreate() throws IOException {
-			Attributes directory = getattr(ROOT);
-			ops.beforeReadingAttributes = failing;
+			ops.beforeReadingAttributes = _ -> {
+				if (Files.exists(root.resolve("new.txt"))) {
+					throw failure;
+				}
+			};
 			ops.beforeReadingUsableSpace = failing;
 
 			CreateResponse response = ok(new CreateRequest(ROOT, "new.txt", NodeType.FILE, 0640), CreateResponse.class);
@@ -3750,9 +4483,9 @@ public class FileSystemOperationsTest {
 			Assertions.assertEquals(0640, response.attributes().mode());
 			Assertions.assertEquals(0, response.attributes().size());
 			Assertions.assertEquals(ROOT, response.attributes().parentId());
-			Assertions.assertEquals(state(directory), state(response.directoryAttributes()));
+			Assertions.assertEquals(state(response.directoryAttributesBefore()), state(response.directoryAttributes()));
 			// derived from what the change established, which is newer than any sample taken before
-			Assertions.assertTrue(response.directoryAttributes().generation() > directory.generation());
+			Assertions.assertTrue(response.directoryAttributes().generation() > response.directoryAttributesBefore().generation());
 			Assertions.assertEquals(Messages.UNKNOWN_USABLE_BYTES, response.freeSpace().usableBytes());
 		}
 
@@ -3763,8 +4496,11 @@ public class FileSystemOperationsTest {
 			Files.setPosixFilePermissions(backing("link", "stale"), PosixFilePermissions.fromString("rw-------"));
 			lookup(ROOT, "link");
 			Files.delete(root.resolve("link"));
-			Attributes directory = getattr(ROOT);
-			ops.beforeReadingAttributes = failing;
+			ops.beforeReadingAttributes = _ -> {
+				if (Files.exists(root.resolve("link"), LinkOption.NOFOLLOW_LINKS)) {
+					throw failure;
+				}
+			};
 			ops.beforeReadingUsableSpace = failing;
 
 			SymlinkResponse response = ok(new SymlinkRequest(ROOT, "link", "t\u00e4rget"), SymlinkResponse.class);
@@ -3775,7 +4511,7 @@ public class FileSystemOperationsTest {
 			Assertions.assertEquals(0644, response.attributes().mode());
 			Assertions.assertEquals(7, response.attributes().size());
 			Assertions.assertEquals(ROOT, response.attributes().parentId());
-			Assertions.assertEquals(state(directory), state(response.directoryAttributes()));
+			Assertions.assertEquals(state(response.directoryAttributesBefore()), state(response.directoryAttributes()));
 			Assertions.assertEquals(Messages.UNKNOWN_USABLE_BYTES, response.freeSpace().usableBytes());
 		}
 
@@ -3783,7 +4519,6 @@ public class FileSystemOperationsTest {
 		@DisplayName("a rename still succeeds, with the last known attributes")
 		public void testRename() throws IOException {
 			backing("old.txt", "content");
-			Attributes directory = getattr(ROOT);
 			Attributes file = lookup(ROOT, "old.txt");
 			ops.beforeReadingAttributes = path -> {
 				if (Files.exists(root.resolve("new.txt"))) {
@@ -3796,8 +4531,8 @@ public class FileSystemOperationsTest {
 			Assertions.assertEquals(List.of("new.txt"), backingNames());
 			Assertions.assertEquals("new.txt", response.name());
 			Assertions.assertEquals(state(file), state(response.attributes()));
-			Assertions.assertEquals(state(directory), state(response.sourceDirectoryAttributes()));
-			Assertions.assertEquals(state(directory), state(response.destinationDirectoryAttributes()));
+			Assertions.assertEquals(state(response.sourceDirectoryAttributesBefore()), state(response.sourceDirectoryAttributes()));
+			Assertions.assertEquals(state(response.destinationDirectoryAttributesBefore()), state(response.destinationDirectoryAttributes()));
 		}
 
 		@Test
@@ -3881,7 +4616,6 @@ public class FileSystemOperationsTest {
 		@DisplayName("a remove still succeeds, with the directory's last known attributes")
 		public void testRemove() throws IOException {
 			backing("file.txt", "content");
-			Attributes directory = getattr(ROOT);
 			Attributes file = lookup(ROOT, "file.txt");
 			ops.beforeReadingAttributes = path -> {
 				if (!Files.exists(root.resolve("file.txt"))) {
@@ -3892,7 +4626,7 @@ public class FileSystemOperationsTest {
 			RemoveResponse response = ok(new RemoveRequest(file.nodeId(), ROOT, "file.txt"), RemoveResponse.class);
 
 			Assertions.assertEquals(state(file), state(response.attributes()));
-			Assertions.assertEquals(state(directory), state(response.directoryAttributes()));
+			Assertions.assertEquals(state(response.directoryAttributesBefore()), state(response.directoryAttributes()));
 		}
 	}
 
@@ -4884,6 +5618,185 @@ public class FileSystemOperationsTest {
 			continueClosing.countDown();
 			done(close, CloseResponse.class);
 			done(sync, SyncResponse.class);
+		}
+
+		@Test
+		@DisplayName("a sync that reads a file open for writing while renames through the volume put another file at its path compares nothing")
+		public void testSyncAcrossRenamesOfDirectory() throws Exception {
+			Files.createDirectories(root.resolve("d"));
+			Files.createDirectories(root.resolve("e"));
+			backing("d/f", "0123456789");
+			backing("e/f", "other");
+			long d = lookup(ROOT, "d").nodeId();
+			long e = lookup(ROOT, "e").nodeId();
+			long file = lookup(d, "f").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "ab");
+			CountDownLatch reading = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			ops.beforeReadingAttributes = blockingOnce(root.resolve("d/f"), reading, release);
+
+			Future<Response> sync = async(new SyncRequest());
+			Assertions.assertTrue(reading.await(5, TimeUnit.SECONDS));
+			try {
+				done(async(new RenameRequest(d, ROOT, "d", ROOT, "moved")), RenameResponse.class);
+				done(async(new RenameRequest(e, ROOT, "e", ROOT, "d")), RenameResponse.class);
+			} finally {
+				release.countDown();
+			}
+			done(sync, SyncResponse.class);
+
+			write(file, 2, "cd");
+			Assertions.assertEquals("abcd456789", Files.readString(root.resolve("moved/f")));
+		}
+
+		@Test
+		@DisplayName("a sync during a rename through the volume of a directory above an open file waits for that rename and saves the file at its new path")
+		public void testSyncDuringRenameAbove() throws Exception {
+			Files.createDirectories(root.resolve("d"));
+			backing("d/f", "0123456789");
+			long d = lookup(ROOT, "d").nodeId();
+			long file = lookup(d, "f").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "ab");
+			CountDownLatch resolving = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			Runnable blocking = HookedOperations.blockingOnce(resolving, release);
+			var storedName = ops.storedNameReader;
+			ops.storedNameReader = path -> {
+				if (Files.exists(root.resolve("e/f"), LinkOption.NOFOLLOW_LINKS)) {
+					blocking.run();
+				}
+				return storedName.apply(path);
+			};
+			ops.beforeResolvingRealPath = _ -> {
+				if (Files.exists(root.resolve("e/f"), LinkOption.NOFOLLOW_LINKS)) {
+					blocking.run();
+				}
+			};
+			// the rename moved the directory on the backing store, and has not given the file its new path yet
+			Future<Response> rename = async(new RenameRequest(d, ROOT, "d", ROOT, "e"));
+			Assertions.assertTrue(resolving.await(5, TimeUnit.SECONDS));
+
+			Future<Response> sync = async(new SyncRequest());
+
+			try {
+				assertWaits(sync);
+			} finally {
+				release.countDown();
+			}
+			done(rename, RenameResponse.class);
+			done(sync, SyncResponse.class);
+			write(file, 2, "cd");
+			Assertions.assertEquals("abcd456789", Files.readString(root.resolve("e/f")));
+		}
+
+		@Test
+		@DisplayName("a sync that finds a file open for writing changed outside, while a rename through the volume moves the directory above it, makes it lose writes")
+		public void testSyncOfChangedFileDuringRenameAbove() throws Exception {
+			Files.createDirectories(root.resolve("d"));
+			backing("d/f", "0123456789");
+			long d = lookup(ROOT, "d").nodeId();
+			long file = lookup(d, "f").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "ab");
+			FileTime own = Files.getLastModifiedTime(root.resolve("d/f"));
+			Files.writeString(root.resolve("d/f"), "ABCDEFGHIJ");
+			CountDownLatch reading = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			ops.afterReadingAttributes = blockingOnce(root.resolve("d/f"), reading, release);
+
+			// the sync read the changed file, and the directory moves before it judges what it read
+			Future<Response> sync = async(new SyncRequest());
+			Assertions.assertTrue(reading.await(5, TimeUnit.SECONDS));
+			try {
+				done(async(new RenameRequest(d, ROOT, "d", ROOT, "moved")), RenameResponse.class);
+			} finally {
+				release.countDown();
+			}
+			done(sync, SyncResponse.class);
+			// as a vault's save does, which takes the changed file's time for its own
+			Files.setLastModifiedTime(root.resolve("moved/f"), own);
+
+			assertStatus(Errno.ESTALE, new WriteRequest(file, 2, ByteBuffer.wrap("cd".getBytes(StandardCharsets.UTF_8))));
+
+			Assertions.assertEquals("ABCDEFGHIJ", Files.readString(root.resolve("moved/f")));
+		}
+
+		@Test
+		@DisplayName("a sync leaves out a file that was closed and forgotten while it checked another")
+		public void testSyncAcrossForget() throws Exception {
+			backing("f", "");
+			backing("g", "");
+			Map<Path, Long> files = Map.of(root.resolve("f"), lookup(ROOT, "f").nodeId(), root.resolve("g"), lookup(ROOT, "g").nodeId());
+			for (long file : files.values()) {
+				write(file, 0, "data");
+			}
+			CountDownLatch reading = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			Runnable blocking = HookedOperations.blockingOnce(reading, release);
+			AtomicReference<Path> checkedFirst = new AtomicReference<>();
+			ops.beforeReadingAttributes = path -> {
+				if (files.containsKey(path) && checkedFirst.compareAndSet(null, path)) {
+					blocking.run();
+				}
+			};
+
+			Future<Response> sync = async(new SyncRequest());
+			Assertions.assertTrue(reading.await(5, TimeUnit.SECONDS));
+			long other = files.get(checkedFirst.get().equals(root.resolve("f")) ? root.resolve("g") : root.resolve("f"));
+			ok(new CloseRequest(other, 0), CloseResponse.class);
+			ok(new ForgetRequest(other, 1), ForgetResponse.class);
+			release.countDown();
+
+			done(sync, SyncResponse.class);
+		}
+
+		@Test
+		@DisplayName("a sync waits for the close of a channel that a forget is closing")
+		public void testSyncDuringForget() throws Exception {
+			backing("f", "");
+			long file = lookup(ROOT, "f").nodeId();
+			CountDownLatch closing = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			ops.channelWrapper = channel -> hooked(channel, Map.of(ChannelCall.CLOSE, HookedOperations.blockingOnce(closing, release)));
+			write(file, 0, "data");
+			Future<Response> forget = async(new ForgetRequest(file, 1));
+			Assertions.assertTrue(closing.await(5, TimeUnit.SECONDS));
+
+			Future<Response> sync = async(new SyncRequest());
+
+			assertWaits(sync);
+			release.countDown();
+			done(forget, ForgetResponse.class);
+			done(sync, SyncResponse.class);
+		}
+
+		@Test
+		@DisplayName("a sync goes ahead while a rename of a directory above an open file waits for another request in it")
+		public void testSyncWhileRenameAboveWaits() throws Exception {
+			Files.createDirectories(root.resolve("d"));
+			backing("d/f", "0123456789");
+			backing("d/g", "");
+			long d = lookup(ROOT, "d").nodeId();
+			long file = lookup(d, "f").nodeId();
+			long other = lookup(d, "g").nodeId();
+			write(file, 0, "ab");
+			CountDownLatch reading = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			ops.beforeReadingAttributes = blockingOnce(root.resolve("d/g"), reading, release);
+			Future<Response> getattr = async(new GetattrRequest(other));
+			Assertions.assertTrue(reading.await(5, TimeUnit.SECONDS));
+			Future<Response> rename = async(new RenameRequest(d, ROOT, "d", ROOT, "e"));
+			assertWaits(rename);
+
+			try {
+				done(async(new SyncRequest()), SyncResponse.class);
+			} finally {
+				release.countDown();
+			}
+			done(getattr, GetattrResponse.class);
+			done(rename, RenameResponse.class);
 		}
 
 		@Test

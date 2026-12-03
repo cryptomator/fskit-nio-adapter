@@ -93,6 +93,18 @@ public class HookedOperations extends FileSystemOperations {
 				before.getOrDefault(ChannelCall.WRITE, nothing).run();
 				return channel.write(invocation.<ByteBuffer>getArgument(0), invocation.<Long>getArgument(1));
 			});
+			Mockito.when(hooked.write(Mockito.any(ByteBuffer.class))).thenAnswer(invocation -> {
+				before.getOrDefault(ChannelCall.WRITE, nothing).run();
+				return channel.write(invocation.<ByteBuffer>getArgument(0));
+			});
+			Mockito.when(hooked.position(Mockito.anyLong())).thenAnswer(invocation -> {
+				channel.position(invocation.<Long>getArgument(0));
+				return hooked;
+			});
+			Mockito.when(hooked.truncate(Mockito.anyLong())).thenAnswer(invocation -> {
+				channel.truncate(invocation.<Long>getArgument(0));
+				return hooked;
+			});
 			Mockito.when(hooked.size()).thenAnswer(_ -> channel.size());
 			Mockito.doAnswer(_ -> {
 				before.getOrDefault(ChannelCall.FORCE, nothing).run();

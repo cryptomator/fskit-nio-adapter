@@ -6,12 +6,14 @@ import org.jetbrains.annotations.Nullable;
 
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * One entry of the backing file system, as known to the kernel.
  * <p>
- * {@link NodeTable} changes {@link #path}, {@link #parentId}, {@link #type}, {@link #unlinked}, {@link #forgotten} and {@link #lookups} under its monitor. {@link #path}, {@link #parentId} and {@link #unlinked} change through a rename or a removal only under that operation's write lock on the node's path. Every operation on the node checks {@link #path} and {@link #unlinked} again once it holds its own lock set, and {@code REMOVE} and {@code RENAME} check {@link #parentId} as well. {@link #type} follows every published sample. {@link #channel}, {@link #modes}, {@link #fileKey} and {@link #writeLost} are guarded by {@link #data}, {@link #attributes} by the entry's sampling lock, or by the node's monitor once it is {@link #unlinked}.
+ * {@link NodeTable} changes {@link #path}, {@link #parentId}, {@link #type}, {@link #unlinked}, {@link #forgotten} and {@link #lookups} under its monitor. {@link #path}, {@link #parentId} and {@link #unlinked} change through a rename or a removal only under that operation's write lock on the node's path. Every operation on the node checks {@link #path} and {@link #unlinked} again once it holds its own lock set, and {@code REMOVE} and {@code RENAME} check {@link #parentId} as well. {@link #type} follows every published sample. {@link #channel}, {@link #modes}, {@link #fileKey}, {@link #version} and {@link #writeLost} are guarded by {@link #data}, {@link #attributes} by the entry's sampling lock, or by the node's monitor once it is {@link #unlinked}.
  */
 final class Node {
 
@@ -49,7 +51,18 @@ final class Node {
 	 */
 	@Nullable Object fileKey;
 	/**
-	 * Whether a writable {@link #channel} of the node failed to close, which can lose what was written through it. The kernel writes that data again. So until the node is forgotten, or an entry is created at its path, its file is not opened by its path for writing, since the data would be saved over whatever the file holds by then. On a vault, that can be a version changed in place.
+	 * The file as the server last saw it while it has a {@link #channel}: as it was when the channel was opened, or after the server's own last write or change of its size or modification time. {@code null} if it is not known, as after the server's own change whose attributes could not be read, and while such a change is applied.
+	 */
+	@Nullable Version version;
+	/**
+	 * Whether the node lost writes. That happens when
+	 * <ul>
+	 * <li>a writable {@link #channel} failed to close, which can lose what was written through it,</li>
+	 * <li>a write or a change of the size or modification time was refused, since the file had changed outside the volume since its {@link #version},</li>
+	 * <li>the file was found changed before a writable channel saved what it held, or</li>
+	 * <li>the file could not be read before such a channel was closed.</li>
+	 * </ul>
+	 * The kernel writes that data again. So until the node is forgotten, or an entry is created at its path, its file is neither written nor opened by its path for writing, since the data would be saved over whatever the file holds by then. On a vault, that can be a version changed in place.
 	 */
 	boolean writeLost;
 
@@ -58,5 +71,23 @@ final class Node {
 		this.parentId = parentId;
 		this.path = path;
 		this.type = type;
+	}
+
+	/**
+	 * What tells a version of a file from another: a change in place moves its size or modification time, and a replacement through a rename its key. A change in place that keeps the size and restores the time goes unnoticed.
+	 */
+	record Version(long size, FileTime modified, @Nullable Object fileKey) {
+
+		static Version of(BasicFileAttributes attributes) {
+			return new Version(attributes.size(), attributes.lastModifiedTime(), attributes.fileKey());
+		}
+
+		/**
+		 * @param sizeChanged Whether the change may have set the size, which is then taken from the attributes as well
+		 * @return This version moved by a change the server made, as the attributes read after it show
+		 */
+		Version after(BasicFileAttributes attributes, boolean sizeChanged) {
+			return new Version(sizeChanged ? attributes.size() : size, attributes.lastModifiedTime(), fileKey);
+		}
 	}
 }
