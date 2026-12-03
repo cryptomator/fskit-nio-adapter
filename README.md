@@ -42,7 +42,7 @@ Swift (macOS 27 SDK, Swift 6.2 or later):
 cd fskit
 swift test                  # codec tests against protocol/vectors, and client tests
 scripts/interop-test.sh     # Swift client against the Java server, nothing is mounted
-scripts/process.sh          # SwiftFormat and SwiftLint, both have to be installed
+scripts/process.sh          # SwiftFormat and SwiftLint (both have to be installed), and a parse check of smoke-test.sh
 ```
 
 The Swift sources follow [SwiftFormat](https://github.com/nicklockwood/SwiftFormat) and [SwiftLint](https://github.com/realm/SwiftLint), configured in `fskit/.swiftformat` and `fskit/.swiftlint.yml`.
