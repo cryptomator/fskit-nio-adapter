@@ -52,7 +52,7 @@ jobs:
             target/*-appex.zip
       - name: Install SwiftLint
         run: brew install swiftlint
-      - name: Swift Format and Lint
+      - name: Swift Format and Lint, Smoke Test Parse Check
         run: fskit/scripts/process.sh
       - name: Swift Tests
         run: swift test --package-path fskit

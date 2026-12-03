@@ -227,12 +227,13 @@ await_reply() {
 		# looked up first: once the program is gone, its last reply is in the log
 		program_alive && alive=1 || alive=0
 		# a last line that is still incomplete is left for the next look
-		found="$(tail -c +$(( REPLY_END + 1 )) "$PROGRAM_LOG" | /usr/bin/perl -ne '
-			BEGIN { binmode(STDIN); binmode(STDOUT) }
-			next if $found || !/\n\z/;
-			$length += length;
-			if (/SmokeMountMain - REPLY (.*)/) { $found = 1; print "$length $1\n" }
-		')"
+		found="$(tail -c +$(( REPLY_END + 1 )) "$PROGRAM_LOG" | /usr/bin/perl -n /dev/fd/4 4<<'PERL'
+BEGIN { binmode(STDIN); binmode(STDOUT) }
+next if $found || !/\n\z/;
+$length += length;
+if (/SmokeMountMain - REPLY (.*)/) { $found = 1; print "$length $1\n" }
+PERL
+		)"
 		if [[ -n "$found" ]]; then
 			read -r length REPLY_MARKER REPLY_ID REPLY_MESSAGE <<< "$found"
 			REPLY_END+=$length
@@ -416,56 +417,57 @@ unmount_volume() {
 # scan_log <offset>: fails the scenario if the log reports a defect between the cursor and that offset, which becomes the cursor
 scan_log() {
 	local problems
-	problems="$(tail -c +$(( LOG_CURSOR + 1 )) "$PROGRAM_LOG" | EXPECTED_WARNING="$EXPECTED_WARNING" EXPECTED_FAILURE="$EXPECTED_FAILURE" LC_ALL=C awk -v offset="$LOG_CURSOR" -v to="$1" -v windows="$WINDOWS" '
-		# declared(<variable>): whether the line holds one of the texts, separated by "|", that a scenario declared in that variable
-		function declared(name,    texts, count, i) {
-			count = ENVIRON[name] == "" ? 0 : split(ENVIRON[name], texts, "|")
-			for (i = 1; i <= count; i++) {
-				if (index($0, texts[i])) {
-					seen[name, texts[i]]++
-					return 1
-				}
-			}
-			return 0
+	problems="$(tail -c +$(( LOG_CURSOR + 1 )) "$PROGRAM_LOG" | EXPECTED_WARNING="$EXPECTED_WARNING" EXPECTED_FAILURE="$EXPECTED_FAILURE" LC_ALL=C awk -v offset="$LOG_CURSOR" -v to="$1" -v windows="$WINDOWS" -f /dev/fd/4 4<<'AWK'
+# declared(<variable>): whether the line holds one of the texts, separated by "|", that a scenario declared in that variable
+function declared(name,    texts, count, i) {
+	count = ENVIRON[name] == "" ? 0 : split(ENVIRON[name], texts, "|")
+	for (i = 1; i <= count; i++) {
+		if (index($0, texts[i])) {
+			seen[name, texts[i]]++
+			return 1
 		}
-		function missing(name, kind,    texts, count, i) {
-			count = ENVIRON[name] == "" ? 0 : split(ENVIRON[name], texts, "|")
-			for (i = 1; i <= count; i++) {
-				if (!seen[name, texts[i]]) {
-					print "the expected " kind " is missing: " texts[i]
-				}
-			}
+	}
+	return 0
+}
+function missing(name, kind,    texts, count, i) {
+	count = ENVIRON[name] == "" ? 0 : split(ENVIRON[name], texts, "|")
+	for (i = 1; i <= count; i++) {
+		if (!seen[name, texts[i]]) {
+			print "the expected " kind " is missing: " texts[i]
 		}
-		BEGIN { count = split(windows, bounds, " ") }
-		{ start = offset; offset += length($0) + 1 }
-		start >= to { next }
-		# every line of the fs package is a failure it reported for an operation
-		/^[0-9:.]+ \[[^]]*\] [A-Z]+ org\.cryptomator\.frontend\.fskit\.fs\./ && !declared("EXPECTED_FAILURE") { print "the fs package reported a failure: " $0 }
-		/^[0-9:.]+ \[[^]]*\] (WARN|ERROR) / && !declared("EXPECTED_WARNING") { print "unexpected: " $0 }
-		/ org\.cryptomator\.frontend\.fskit\.BridgeSession - Session ended/ {
-			window = 0
-			for (i = 1; i < count; i += 2) {
-				if (start >= bounds[i] && start < bounds[i + 1]) {
-					window = i
-				}
-			}
-			if (!window) {
-				print "a session ended outside an unmount: " $0
-			} else if (++ended[window] > 1) {
-				print "a second session ended during one unmount: " $0
-			}
+	}
+}
+BEGIN { count = split(windows, bounds, " ") }
+{ start = offset; offset += length($0) + 1 }
+start >= to { next }
+# every line of the fs package is a failure it reported for an operation
+/^[0-9:.]+ \[[^]]*\] [A-Z]+ org\.cryptomator\.frontend\.fskit\.fs\./ && !declared("EXPECTED_FAILURE") { print "the fs package reported a failure: " $0 }
+/^[0-9:.]+ \[[^]]*\] (WARN|ERROR) / && !declared("EXPECTED_WARNING") { print "unexpected: " $0 }
+/ org\.cryptomator\.frontend\.fskit\.BridgeSession - Session ended/ {
+	window = 0
+	for (i = 1; i < count; i += 2) {
+		if (start >= bounds[i] && start < bounds[i + 1]) {
+			window = i
 		}
-		# a clean scan must contain one session end per unmount, and every warning and failure a scenario declared. Over a run of all scenarios, that shows that the three rules still match the log.
-		END {
-			for (i = 1; i < count; i += 2) {
-				if (!ended[i]) {
-					print "no session ended during an unmount"
-				}
-			}
-			missing("EXPECTED_WARNING", "warning")
-			missing("EXPECTED_FAILURE", "failure")
+	}
+	if (!window) {
+		print "a session ended outside an unmount: " $0
+	} else if (++ended[window] > 1) {
+		print "a second session ended during one unmount: " $0
+	}
+}
+# a clean scan must contain one session end per unmount, and every warning and failure a scenario declared. Over a run of all scenarios, that shows that the three rules still match the log.
+END {
+	for (i = 1; i < count; i += 2) {
+		if (!ended[i]) {
+			print "no session ended during an unmount"
 		}
-	')" || problems="the log could not be scanned"
+	}
+	missing("EXPECTED_WARNING", "warning")
+	missing("EXPECTED_FAILURE", "failure")
+}
+AWK
+	)" || problems="the log could not be scanned"
 	LOG_CURSOR=$1
 	WINDOWS=()
 	EXPECTED_WARNING=""
@@ -532,11 +534,12 @@ append_to() {
 forgotten_within() {
 	local seen attempt
 	for attempt in {1..$(( $3 * 10 ))}; do
-		seen="$(tail -c +$(( $2 + 1 )) "$PROGRAM_LOG" | LC_ALL=C awk -v node="[nodeId=$1," -v alone="${4:-}" '
-			!index($0, "BridgeSession - ") || !index($0, node) { next }
-			index($0, "ForgetRequest" node) { print "forgotten"; exit }
-			alone != "" && /-> Failure\[status=(2|70)\]/ { print "refused before the forget: " $0; exit }
-		')" || return 1
+		seen="$(tail -c +$(( $2 + 1 )) "$PROGRAM_LOG" | LC_ALL=C awk -v node="[nodeId=$1," -v alone="${4:-}" -f /dev/fd/4 4<<'AWK'
+!index($0, "BridgeSession - ") || !index($0, node) { next }
+index($0, "ForgetRequest" node) { print "forgotten"; exit }
+alone != "" && /-> Failure\[status=(2|70)\]/ { print "refused before the forget: " $0; exit }
+AWK
+		)" || return 1
 		if [[ "$seen" == forgotten ]]; then
 			return 0
 		elif [[ -n "$seen" ]]; then
@@ -608,22 +611,22 @@ lists_backing_names() {
 
 # requests_between <first name> <second name> <start of a request>: counts the requests that the program's log shows between the lookups of the two names and that start with the third argument, such as "SyncRequest[". BridgeSession traces every request it serves. Prints nothing unless the log shows both lookups.
 requests_between() {
-	LC_ALL=C awk -v from="name=$1]" -v to="name=$2]" -v kind="BridgeSession - $3" '
-		!index($0, "BridgeSession - ") { next }
-		index($0, from) { opened = 1; inside = 1; next }
-		opened && index($0, to) { closed = 1; inside = 0 }
-		inside && index($0, kind) { count++ }
-		END { if (opened && closed) print count + 0 }
-	' "$PROGRAM_LOG"
+	LC_ALL=C awk -v from="name=$1]" -v to="name=$2]" -v kind="BridgeSession - $3" -f /dev/fd/4 "$PROGRAM_LOG" 4<<'AWK'
+!index($0, "BridgeSession - ") { next }
+index($0, from) { opened = 1; inside = 1; next }
+opened && index($0, to) { closed = 1; inside = 0 }
+inside && index($0, kind) { count++ }
+END { if (opened && closed) print count + 0 }
+AWK
 }
 
 # writes_before <offset> <node> <name>: prints how many WRITEs of the node the program's log traces from the byte offset up to the lookup of the name, and nothing when that lookup is missing
 writes_before() {
-	tail -c "+$(($1 + 1))" "$PROGRAM_LOG" | LC_ALL=C awk -v kind="BridgeSession - WriteRequest[nodeId=$2," -v to="name=$3]" '
-		!index($0, "BridgeSession - ") { next }
-		index($0, to) { print count + 0; exit }
-		index($0, kind) { count++ }
-	'
+	tail -c "+$(($1 + 1))" "$PROGRAM_LOG" | LC_ALL=C awk -v kind="BridgeSession - WriteRequest[nodeId=$2," -v to="name=$3]" -f /dev/fd/4 4<<'AWK'
+!index($0, "BridgeSession - ") { next }
+index($0, to) { print count + 0; exit }
+index($0, kind) { count++ }
+AWK
 }
 
 # node_of <name> <requests>: prints the node id that the last reply to one of the requests gave the item of that name in the program's log. <requests> is an alternation such as Create|Lookup.
@@ -743,61 +746,61 @@ walk_in_parallel() {
 
 # continuations_without_verifier <offset>: reads the requests BridgeSession traced from that offset of the program's log on. Fails if a READDIR that continues a listing without its verifier failed, or if there is no READDIR at all. Leaves the number of such requests that were served in the file served-without-verifier of the scenario's directory.
 continuations_without_verifier() {
-	tail -c +$(( $1 + 1 )) "$PROGRAM_LOG" | LC_ALL=C awk -v served_file="$SCENARIO_DIR/served-without-verifier" '
-		!/BridgeSession - ReaddirRequest\[/ { next }
-		{ listings++ }
-		!/ReaddirRequest\[nodeId=[0-9]+, cookie=[1-9-][0-9]*, verifier=0, / { next }
-		/ -> Failure\[/ { failed++; if (failed <= 3) print }
-		/ -> ReaddirResponse\[/ { served++ }
-		END {
-			if (!listings) {
-				print "the log shows no READDIR"
-				exit 1
-			}
-			print served + 0 > served_file
-			exit failed > 0
-		}
-	'
+	tail -c +$(( $1 + 1 )) "$PROGRAM_LOG" | LC_ALL=C awk -v served_file="$SCENARIO_DIR/served-without-verifier" -f /dev/fd/4 4<<'AWK'
+!/BridgeSession - ReaddirRequest\[/ { next }
+{ listings++ }
+!/ReaddirRequest\[nodeId=[0-9]+, cookie=[1-9-][0-9]*, verifier=0, / { next }
+/ -> Failure\[/ { failed++; if (failed <= 3) print }
+/ -> ReaddirResponse\[/ { served++ }
+END {
+	if (!listings) {
+		print "the log shows no READDIR"
+		exit 1
+	}
+	print served + 0 > served_file
+	exit failed > 0
+}
+AWK
 }
 
 # count_tree <directory>: prints the number of entries in the directory and below it, the directory included. Descends into each directory as soon as its parent's listing names it and continues that listing afterwards, as a walk that goes depth-first without reading a directory to its end does. find interleaves listings as well, but not on every run.
 count_tree() {
-	/usr/bin/perl -e '
-		sub count {
-			my ($directory) = @_;
-			opendir(my $handle, $directory) or die "opendir $directory: $!\n";
-			my $count = 1;
-			$! = 0;
-			while (defined(my $name = readdir($handle))) {
-				next if $name eq "." || $name eq "..";
-				$count += -d "$directory/$name" && !-l "$directory/$name" ? count("$directory/$name") : 1;
-				$! = 0;
-			}
-			die "readdir $directory: $!\n" if $!;
-			return $count;
-		}
-		print count($ARGV[0]), "\n";
-	' "$1"
+	/usr/bin/perl - "$1" <<'PERL'
+sub count {
+	my ($directory) = @_;
+	opendir(my $handle, $directory) or die "opendir $directory: $!\n";
+	my $count = 1;
+	$! = 0;
+	while (defined(my $name = readdir($handle))) {
+		next if $name eq "." || $name eq "..";
+		$count += -d "$directory/$name" && !-l "$directory/$name" ? count("$directory/$name") : 1;
+		$! = 0;
+	}
+	die "readdir $directory: $!\n" if $!;
+	return $count;
+}
+print count($ARGV[0]), "\n";
+PERL
 }
 
 # list_across_changes <directory> <other directory> ...: reads 50 names of the directory, creates a file in it and lists the other directories, then reads the directory to its end. Prints the number of names it read.
 list_across_changes() {
-	/usr/bin/perl -e '
-		my ($directory, @others) = @ARGV;
-		opendir(my $handle, $directory) or die "opendir: $!\n";
-		my $count = 0;
-		for (1 .. 50) {
-			defined(readdir($handle)) or die "the listing ended after $count names\n";
-			$count++;
-		}
-		open(my $file, ">", "$directory/created-meanwhile") or die "create: $!\n";
-		close($file) or die "close: $!\n";
-		system("/bin/sh", "-c", q{ls "$@" > /dev/null}, "sh", @others) == 0 or die "ls failed\n";
-		$! = 0;
-		$count++ while defined(readdir($handle));
-		die "readdir: $!\n" if $!;
-		print "$count\n";
-	' "$@"
+	/usr/bin/perl - "$@" <<'PERL'
+my ($directory, @others) = @ARGV;
+opendir(my $handle, $directory) or die "opendir: $!\n";
+my $count = 0;
+for (1 .. 50) {
+	defined(readdir($handle)) or die "the listing ended after $count names\n";
+	$count++;
+}
+open(my $file, ">", "$directory/created-meanwhile") or die "create: $!\n";
+close($file) or die "close: $!\n";
+system("/bin/sh", "-c", q{ls "$@" > /dev/null}, "sh", @others) == 0 or die "ls failed\n";
+$! = 0;
+$count++ while defined(readdir($handle));
+die "readdir: $!\n" if $!;
+print "$count\n";
+PERL
 }
 
 # touch_extreme <date> <file> [<seconds>]: sets a date the volume may refuse. touch may fail with "Invalid argument". If it succeeds, stat must show the date, or <seconds>, the time the date is known to be cut down to.
@@ -817,20 +820,20 @@ touch_extreme() {
 
 # read_while_renamed <directory> <expected content>: opens moving/held.bin, then 20 times renames moving to moved, reads the file through the open descriptor and renames it back
 read_while_renamed() {
-	/usr/bin/perl -e '
-		my ($directory, $expected) = @ARGV;
-		open(my $source, "<", $expected) or die "open: $!\n";
-		my $want = do { local $/; <$source> };
-		open(my $held, "<", "$directory/moving/held.bin") or die "open: $!\n";
-		for (1 .. 20) {
-			rename("$directory/moving", "$directory/moved") or die "rename: $!\n";
-			sysseek($held, 0, 0);
-			my ($read, $chunk) = ("", "");
-			$read .= $chunk while sysread($held, $chunk, 65536);
-			$read eq $want or die "the held file reads differently\n";
-			rename("$directory/moved", "$directory/moving") or die "rename back: $!\n";
-		}
-	' "$1" "$2"
+	/usr/bin/perl - "$1" "$2" <<'PERL'
+my ($directory, $expected) = @ARGV;
+open(my $source, "<", $expected) or die "open: $!\n";
+my $want = do { local $/; <$source> };
+open(my $held, "<", "$directory/moving/held.bin") or die "open: $!\n";
+for (1 .. 20) {
+	rename("$directory/moving", "$directory/moved") or die "rename: $!\n";
+	sysseek($held, 0, 0);
+	my ($read, $chunk) = ("", "");
+	$read .= $chunk while sysread($held, $chunk, 65536);
+	$read eq $want or die "the held file reads differently\n";
+	rename("$directory/moved", "$directory/moving") or die "rename back: $!\n";
+}
+PERL
 }
 
 # any_alive <pid> ...: whether one of the processes is still running
@@ -1878,50 +1881,50 @@ await_file() {
 
 # holder_read <file> <signal directory>: holds the file open in the background, reads it, reads it again through the same descriptor once go1 exists, and closes it once go2 exists. Writes what it read to holder.out.
 holder_read() {
-	/usr/bin/perl -e '
-		$| = 1;
-		my ($f, $d) = @ARGV;
-		sub touch { open(my $s, ">", "$d/$_[0]") or die; close $s }
-		sub await { select(undef, undef, undef, 0.1) until -e "$d/$_[0]" }
-		open(my $h, "<", $f) or die "open: $!";
-		my $n = sysread($h, my $b, 100); print "first ($n): $b\n";
-		touch("ready"); await("go1");
-		sysseek($h, 0, 0); $n = sysread($h, $b, 100); print "second (", defined $n ? $n : "error $!", "): $b\n";
-		touch("reread"); await("go2");
-		close($h) or print "close: $!\n"; touch("closed");
-	' "$1" "$2" > "$2/holder.out" 2>&1 &
+	/usr/bin/perl - "$1" "$2" > "$2/holder.out" 2>&1 <<'PERL' &
+$| = 1;
+my ($f, $d) = @ARGV;
+sub touch { open(my $s, ">", "$d/$_[0]") or die; close $s }
+sub await { select(undef, undef, undef, 0.1) until -e "$d/$_[0]" }
+open(my $h, "<", $f) or die "open: $!";
+my $n = sysread($h, my $b, 100); print "first ($n): $b\n";
+touch("ready"); await("go1");
+sysseek($h, 0, 0); $n = sysread($h, $b, 100); print "second (", defined $n ? $n : "error $!", "): $b\n";
+touch("reread"); await("go2");
+close($h) or print "close: $!\n"; touch("closed");
+PERL
 	BACKGROUND_PIDS+=($!)
 }
 
 # holder_write <file> <signal directory>: opens the file for writing in the background, overwrites its start, and closes it once go3 exists, looking up <file>.closing just before
 holder_write() {
-	/usr/bin/perl -e '
-		use Fcntl;
-		my ($f, $d) = @ARGV;
-		sub touch { open(my $s, ">", "$d/$_[0]") or die; close $s }
-		sysopen(my $h, $f, O_WRONLY) or die "open: $!";
-		syswrite($h, "WRITER") == 6 or die "write: $!";
-		touch("written"); select(undef, undef, undef, 0.1) until -e "$d/go3";
-		# marks the log of the program just before the close
-		lstat("$f.closing");
-		close($h) or die "close: $!";
-	' "$1" "$2" > "$2/writer.out" 2>&1 &
+	/usr/bin/perl - "$1" "$2" > "$2/writer.out" 2>&1 <<'PERL' &
+use Fcntl;
+my ($f, $d) = @ARGV;
+sub touch { open(my $s, ">", "$d/$_[0]") or die; close $s }
+sysopen(my $h, $f, O_WRONLY) or die "open: $!";
+syswrite($h, "WRITER") == 6 or die "write: $!";
+touch("written"); select(undef, undef, undef, 0.1) until -e "$d/go3";
+# marks the log of the program just before the close
+lstat("$f.closing");
+close($h) or die "close: $!";
+PERL
 	BACKGROUND_PIDS+=($!)
 }
 
 # holder_truncate <file> <size> <signal directory>: opens the file for writing in the background, creates "opened" in the signal directory, waits for "go" there, truncates the file through its descriptor to the size, closes it and creates "truncated". Prints its errors to truncate.out there.
 holder_truncate() {
-	/usr/bin/perl -e '
-		$| = 1;
-		my ($f, $size, $d) = @ARGV;
-		sub touch { open(my $s, ">", "$d/$_[0]") or die; close $s }
-		sub await { select(undef, undef, undef, 0.1) until -e "$d/$_[0]" }
-		open(my $h, "+<", $f) or die "open: $!";
-		touch("opened"); await("go");
-		truncate($h, $size) or print "truncate: $!\n";
-		close($h) or print "close: $!\n";
-		touch("truncated");
-	' "$1" "$2" "$3" > "$3/truncate.out" 2>&1 &
+	/usr/bin/perl - "$1" "$2" "$3" > "$3/truncate.out" 2>&1 <<'PERL' &
+$| = 1;
+my ($f, $size, $d) = @ARGV;
+sub touch { open(my $s, ">", "$d/$_[0]") or die; close $s }
+sub await { select(undef, undef, undef, 0.1) until -e "$d/$_[0]" }
+open(my $h, "+<", $f) or die "open: $!";
+touch("opened"); await("go");
+truncate($h, $size) or print "truncate: $!\n";
+close($h) or print "close: $!\n";
+touch("truncated");
+PERL
 	BACKGROUND_PIDS+=($!)
 }
 
