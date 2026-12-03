@@ -631,6 +631,11 @@ node_of() {
 	LC_ALL=C sed -n -E "s/.*BridgeSession - ($2)Request\\[[^]]*name=$1[],].*-> ($2)Response\\[attributes=Attributes\\[[^]]*nodeId=([0-9]+),.*/\\3/p" "$PROGRAM_LOG" | tail -n 1
 }
 
+# mode_requested <node>: the program's log shows a SETATTR of the node that sets the mode alone
+mode_requested() {
+	[[ -n "$1" ]] && grep -q -F "BridgeSession - SetattrRequest[nodeId=$1, valid=2," "$PROGRAM_LOG"
+}
+
 # sync_and_reopen <directory>: creates a file, writes to it, syncs it twice and closes it in one process, then reads it with cat. Looks up the missing names mark-1 to mark-6 between and around these steps, which marks them in the program's log.
 sync_and_reopen() {
 	/usr/bin/perl -e 'use IO::Handle; use Fcntl; my $d = $ARGV[0]; lstat("$d/mark-1"); sysopen(my $file, "$d/reopened.txt", O_WRONLY | O_CREAT | O_EXCL, 0644) or die "open: $!"; syswrite($file, "data") or die "write: $!"; lstat("$d/mark-2"); $file->sync or die "fsync: $!"; lstat("$d/mark-3"); $file->sync or die "fsync: $!"; lstat("$d/mark-4"); close($file) or die "close: $!"; lstat("$d/mark-5")' "$1" || return 1
@@ -642,9 +647,9 @@ write_and_fsync() {
 	/usr/bin/perl -e 'use IO::Handle; open(my $file, ">", $ARGV[0]) or die "open: $!"; syswrite($file, "synced") or die "write: $!"; $file->sync or die "fsync: $!"; close($file) or die "close: $!"' "$1"
 }
 
-# Creates a file with mode 0444 and writes to it through the descriptor that created it.
+# Creates a file with mode 0444, whatever the caller's umask, and writes to it through the descriptor that created it.
 create_read_only() {
-	/usr/bin/perl -e 'use Fcntl; sysopen(my $file, $ARGV[0], O_WRONLY | O_CREAT | O_EXCL, 0444) or die "open: $!"; syswrite($file, "data") or die "write: $!"; close($file) or die "close: $!"' "$1"
+	/usr/bin/perl -e 'use Fcntl; umask(0); sysopen(my $file, $ARGV[0], O_WRONLY | O_CREAT | O_EXCL, 0444) or die "open: $!"; syswrite($file, "data") or die "write: $!"; close($file) or die "close: $!"' "$1"
 }
 
 # replace_xattr <file> <name> <value>: sets an extended attribute that has to exist already, with setxattr and XATTR_REPLACE
@@ -655,6 +660,11 @@ replace_xattr() {
 # set_mode_and_time <file> <mode> <seconds>: sets a mode and a modification time in one setattrlist call, so that both reach the volume in one request. The buffer holds the values for ATTR_CMN_MODTIME and ATTR_CMN_ACCESSMASK.
 set_mode_and_time() {
 	/usr/bin/perl -e 'my $list = pack("S S L5", 5, 0, 0x400 | 0x20000, 0, 0, 0, 0); my $buffer = pack("q q L", $ARGV[2], 0, oct($ARGV[1])); syscall(221, $ARGV[0], $list, $buffer, length($buffer), 0) == 0 or die "setattrlist: $!"' "$1" "$2" "$3"
+}
+
+# chmod_across_swap <file on the volume> <its backing entry> <link target>: opens the file, replaces its backing entry with a link to the target, and sets mode 0755 through the descriptor, which still names the item the volume showed as a file
+chmod_across_swap() {
+	/usr/bin/perl -e 'open(my $file, "<", $ARGV[0]) or die "open: $!\n"; unlink($ARGV[1]) or die "unlink: $!\n"; symlink($ARGV[2], $ARGV[1]) or die "symlink: $!\n"; chmod(0755, $file) or die "chmod: $!\n"; close($file) or die "close: $!\n"' "$1" "$2" "$3"
 }
 
 create_socket() {
@@ -1031,6 +1041,7 @@ listing() {
 }
 
 modes() {
+	local swapped
 	touch -t 201501010000 "$BACKING/times.txt"
 	: > "$BACKING/combined.txt"
 	chmod 644 "$BACKING/combined.txt"
@@ -1039,7 +1050,8 @@ modes() {
 	: > "$BACKING/swapped.txt"
 	: > "$SCENARIO_DIR/outside.txt"
 	chmod 600 "$SCENARIO_DIR/outside.txt"
-	mount_volume "$SCENARIO" plain rw "$BACKING" "$MNT" || return 0
+	# without a source of changes, for the checks of a file replaced with a link at the end
+	mount_volume "$SCENARIO" plain rw "$BACKING" "$MNT" nosource || return 0
 	check "a file created with mode 0444 is written through its descriptor" create_read_only "$MNT/read-only.txt"
 	check "it holds what was written" test "$(cat "$BACKING/read-only.txt")" = data
 	check "it has mode 0444" test "$(stat -f %Lp "$BACKING/read-only.txt")" = 444
@@ -1067,10 +1079,14 @@ modes() {
 	check "the backing directory has both" test "$(stat -f '%Lp %m' "$BACKING/combined.txt")" = "200 1500000000"
 	check_fails "touch is refused on a file its owner may not read" "Permission denied" touch -t 202001020304 "$MNT/unreadable.txt"
 	# Setting a mode follows a link, so the adapter has to notice by itself that an entry it has shown as a file became one. The entry is replaced in the backing directory, against the rule for fixtures: replaced through the mount, it would be a new entry to the adapter.
+	# A chmod by path would look the name up again if macOS had dropped the file, and then rightly follow the link, so the mode goes through a descriptor opened before the swap. Without a source of changes, nothing tells the server of the link before the request arrives, so only its own read of the type can notice it.
 	check "the volume shows another file as a regular file" test -f "$MNT/swapped.txt"
-	check "it is replaced with a link in the backing directory" ln -sf "$SCENARIO_DIR/outside.txt" "$BACKING/swapped.txt"
-	check "chmod on it through the volume succeeds" chmod 755 "$MNT/swapped.txt"
-	check "it leaves the link's target as it was" test "$(stat -f %Lp "$SCENARIO_DIR/outside.txt")" = 600
+	request sync "$SCENARIO"
+	swapped="$(node_of swapped.txt Lookup)"
+	check "chmod through a descriptor succeeds after the file was replaced with a link" chmod_across_swap "$MNT/swapped.txt" "$BACKING/swapped.txt" "$SCENARIO_DIR/outside.txt"
+	request sync "$SCENARIO"
+	check "the mode reached the volume as a request for the file's node" mode_requested "$swapped"
+	check "the link's target keeps its mode" test "$(stat -f %Lp "$SCENARIO_DIR/outside.txt")" = 600
 	unmount_volume "$SCENARIO" "$MNT"
 }
 
