@@ -1,6 +1,6 @@
 # Known limitations
 
-What you notice when you use a vault that Cryptomator mounts through FSKit. Where the same vault was compared through macFUSE, an entry says how macFUSE behaved. The edge cases list where the volume differs from a local disk, whether or not macFUSE does the same. The last section is for apps that mount a plain directory. Observed on macOS 27.0.1, 27.2 and 27.2.1 with JDK 26.
+What you notice when you use a vault that Cryptomator mounts through FSKit. Where the same vault was compared through macFUSE, an entry says how macFUSE behaved. The edge cases list where the volume differs from a local disk, and which of them the same vault shows through macFUSE as well. The last section is for apps that mount a plain directory. Observed on macOS 27.0.1, 27.2 and 27.2.1 with JDK 26.
 
 ## What you will notice
 
@@ -22,28 +22,37 @@ What you notice when you use a vault that Cryptomator mounts through FSKit. Wher
 
 ## Edge cases
 
-- Finder's Trash creates `.Trashes` in the vault's root.
+Through macFUSE, the same vault behaves otherwise in each of these, unless an entry says it was not compared:
+
+- Finder's Trash creates `.Trashes` in the vault's root (not compared through macFUSE).
 - The name `.fseventsd` in the root is reserved, so macOS keeps no history of file system events for the volume. Live events arrive as usual. An entry of that name already in the vault cannot be reached.
-- AppleDouble files (`._<name>`) and `.DS_Store` are hidden, as macFUSE hides them with its `noappledouble` option. Creating such a name fails with "Operation not permitted". A folder that holds a hidden folder cannot be removed.
-- Hard links cannot be created: `ln` fails with "Operation not supported".
-- macOS follows a symbolic link itself, so an absolute target leads into the Mac's own file system, not into the vault.
-- A symbolic link stores its target without a trailing slash and without doubled slashes. A vault also stores it in composed Unicode form.
-- A symbolic link whose target is longer than 1023 bytes cannot be read or followed. A vault can hold one, but none can be created on the volume.
-- `chmod -h` and `touch -h` on a symbolic link report success and change nothing.
-- An extended attribute or resource fork from 256 KiB up to at least 1 MiB is refused with "File too large". `cp` copies the data and exits with status 1, while Finder copies such a file without complaint.
+- A folder that holds a hidden folder, as named below, cannot be removed (not compared through macFUSE).
+- A symbolic link stores its target in composed Unicode form.
+- A symbolic link whose target is longer than 1023 bytes cannot be read or followed (not compared through macFUSE). A vault can hold one.
+- `touch -h` on a symbolic link reports success and changes nothing.
+- An extended attribute or resource fork from 256 KiB up to at least 1 MiB is refused with "File too large". `cp` copies the data and exits with status 1, while Finder copies such a file without complaint. Through macFUSE, every extended attribute is refused.
 - `rm` of a name that another process renames at the same moment can report success although nothing is removed.
-- The volume is case-sensitive.
-- Replacing a folder of the vault with a file or a symbolic link from outside, while it is mounted, is not supported.
-- A rename that replaces an existing entry is atomic only when a file replaces a file. With a folder or a symbolic link on either side, the target is removed first and is gone if the move then fails.
-- A modification or access time cannot be set on an entry whose owner may not read it: `touch` fails with "Permission denied".
-- A time later than 11 April 2262, 23:47:16 UTC, is set to that time.
+- Replacing a folder of the vault with a file or a symbolic link from outside, while it is mounted, is not supported (not compared through macFUSE).
+- A rename that replaces an existing entry is atomic only when a file replaces a file. With a folder or a symbolic link on either side, the target is removed first and is gone if the move then fails (not compared through macFUSE).
 - A time or permission change on a removed file that is still open is ignored.
-- A request that changes several attributes at once, as `setattrlist` does, succeeds when the vault refuses one of them after another was applied. The refused attribute and those after it stay unchanged, and only Cryptomator's log reports it.
-- A file or folder is created even when the vault refuses to set its mode. It then keeps the mode it was created with, which Cryptomator's umask may have cut down.
-- A file that was opened for writing only and then loses its owner-write permission cannot be opened for reading until it is closed.
-- When Cryptomator quits unexpectedly, the volume stays mounted and every access fails with an I/O error until it is unmounted by force: `umount -f`, or `diskutil unmount force` for a volume in `/Volumes`.
-- A volume in `/Volumes` is unmounted through Cryptomator or `diskutil unmount`. `umount` answers "Operation not permitted".
-- A volume in `/Volumes` gets a mount point named after it in ASCII: `Tresor Müller` is mounted at `/Volumes/Tresor Muller`. A character without an ASCII form, and `/`, becomes `_`. Finder shows the name unchanged.
+- A request that changes several attributes at once, as `setattrlist` does, succeeds when the vault refuses one of them after another was applied. The refused attribute and those after it stay unchanged, and only Cryptomator's log reports it (not compared through macFUSE).
+- A file or folder is created even when the vault refuses to set its mode. It then keeps the mode it was created with, which Cryptomator's umask may have cut down (not compared through macFUSE).
+- A file that was opened for writing only and then loses its owner-write permission cannot be read until it is closed: reading what macOS has not cached fails with "Permission denied".
+- When Cryptomator quits unexpectedly, the volume stays mounted and every access fails with an I/O error until it is unmounted by force: `umount -f`, or `diskutil unmount force` for a volume in `/Volumes` (not compared through macFUSE).
+- A volume in `/Volumes` is unmounted through Cryptomator or `diskutil unmount`. `umount` answers "Operation not permitted" (not compared through macFUSE).
+- A volume in `/Volumes` gets a mount point named after it in ASCII: `Tresor Müller` is mounted at `/Volumes/Tresor Muller`. A character without an ASCII form, and `/`, becomes `_`. Finder shows the name unchanged (not compared through macFUSE).
+
+The same vault shows these through macFUSE as well:
+
+- AppleDouble files (`._<name>`) and `.DS_Store` are hidden. Creating such a name fails with "Operation not permitted", where macFUSE answers "No such file or directory".
+- Hard links cannot be created: `ln` fails with "Operation not supported", where macFUSE answers "Function not implemented".
+- macOS follows a symbolic link itself, so an absolute target leads into the Mac's own file system, not into the vault.
+- A symbolic link stores its target without a trailing slash and without doubled slashes.
+- No symbolic link with a target of 1024 bytes or more can be created: macOS refuses it with "File name too long".
+- `chmod -h` on a symbolic link reports success and changes nothing.
+- The volume is case-sensitive.
+- A modification or access time cannot be set on an entry whose owner may not read it: `touch` fails with "Permission denied", where macFUSE answers "Input/output error".
+- A time later than 11 April 2262, 23:47:16 UTC, is set to that time.
 
 ## Plain directories
 
