@@ -22,25 +22,24 @@ What you notice when you use a vault that Cryptomator mounts through FSKit. Wher
 
 ## Edge cases
 
-Through macFUSE, the same vault behaves otherwise in each of these, unless an entry says it was not compared:
+Through macFUSE, the same vault behaves otherwise in each of these:
 
-- Finder's Trash creates `.Trashes` in the vault's root (not compared through macFUSE).
+- Finder's Trash creates `.Trashes` in the vault's root. Through macFUSE, Finder deleted the file at once instead.
 - The name `.fseventsd` in the root is reserved, so macOS keeps no history of file system events for the volume. Live events arrive as usual. An entry of that name already in the vault cannot be reached.
-- A folder that holds a hidden folder, as named below, cannot be removed (not compared through macFUSE).
+- A folder that holds a hidden folder, as named below, cannot be removed: `rmdir` fails with "Directory not empty". macFUSE removes such a folder together with its hidden entries.
 - A symbolic link stores its target in composed Unicode form.
-- A symbolic link whose target is longer than 1023 bytes cannot be read or followed (not compared through macFUSE). A vault can hold one.
+- A symbolic link whose target is longer than 1023 bytes cannot be read or followed: `readlink` and `cat` fail with "File name too long". A vault can hold one. Through macFUSE, `readlink` returns the target cut to 1023 bytes, and following the link fails as well.
 - `touch -h` on a symbolic link reports success and changes nothing.
 - An extended attribute or resource fork from 256 KiB up to at least 1 MiB is refused with "File too large". `cp` copies the data and exits with status 1, while Finder copies such a file without complaint. Through macFUSE, every extended attribute is refused.
 - `rm` of a name that another process renames at the same moment can report success although nothing is removed.
-- Replacing a folder of the vault with a file or a symbolic link from outside, while it is mounted, is not supported (not compared through macFUSE).
-- A rename that replaces an existing entry is atomic only when a file replaces a file. With a folder or a symbolic link on either side, the target is removed first and is gone if the move then fails (not compared through macFUSE).
+- Replacing a folder of the vault with a file or a symbolic link from outside, while it is mounted, is not supported. A folder that another process replaced with a file or a symbolic link still showed with a wrong type 5 s later, and could not be read. Through macFUSE, the file or the link showed at once.
+- A rename that replaces an existing entry is atomic only when a file replaces a file. With a folder or a symbolic link on either side, the target is removed first and is gone if the move then fails. Through macFUSE, the target is gone also when a file replaces a file.
 - A time or permission change on a removed file that is still open is ignored.
-- A request that changes several attributes at once, as `setattrlist` does, succeeds when the vault refuses one of them after another was applied. The refused attribute and those after it stay unchanged, and only Cryptomator's log reports it (not compared through macFUSE).
-- A file or folder is created even when the vault refuses to set its mode. It then keeps the mode it was created with, which Cryptomator's umask may have cut down (not compared through macFUSE).
+- A request that changes several attributes at once, as `setattrlist` does, succeeds when the vault refuses one of them after another was applied. The refused attribute and those after it stay unchanged, and only Cryptomator's log reports it. Through macFUSE, such a request fails with "Input/output error", although what was applied stays.
 - A file that was opened for writing only and then loses its owner-write permission cannot be read until it is closed: reading what macOS has not cached fails with "Permission denied".
-- When Cryptomator quits unexpectedly, the volume stays mounted and every access fails with an I/O error until it is unmounted by force: `umount -f`, or `diskutil unmount force` for a volume in `/Volumes` (not compared through macFUSE).
-- A volume in `/Volumes` is unmounted through Cryptomator or `diskutil unmount`. `umount` answers "Operation not permitted" (not compared through macFUSE).
-- A volume in `/Volumes` gets a mount point named after it in ASCII: `Tresor Müller` is mounted at `/Volumes/Tresor Muller`. A character without an ASCII form, and `/`, becomes `_`. Finder shows the name unchanged (not compared through macFUSE).
+- When Cryptomator quits unexpectedly, every access to the volume fails with "Input/output error", and only a forced unmount removes it: `umount -f`, or `diskutil unmount force` for a volume in `/Volumes`. Through macFUSE, accesses fail with "Device not configured", and a plain `umount` removes the mount.
+- A volume in `/Volumes` is unmounted through Cryptomator or `diskutil unmount`. `umount` answers "Operation not permitted", where macFUSE unmounts.
+- A volume in `/Volumes` gets a mount point named after it in ASCII: `Tresor Müller` is mounted at `/Volumes/Tresor Muller`. A character without an ASCII form, and `/`, becomes `_`. Finder shows the name unchanged. macFUSE keeps the name.
 
 The same vault shows these through macFUSE as well:
 
