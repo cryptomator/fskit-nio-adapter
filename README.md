@@ -114,7 +114,7 @@ macOS installs the extension switched off. A mount then opens System Settings at
 
 A mount does not survive its JVM. When the JVM dies, operations on the volume fail with an I/O error at once. `umount -f` removes the mount, and `diskutil unmount force` removes one in `/Volumes`. The directory holding the manifest stays in the temp directory.
 
-A mount does not survive its extension process either. When the process dies, macOS removes the mount at once, and an operation in flight fails with "Device not configured". A mount point the app chose is a plain directory again, so whatever is written to it afterwards lands in that directory, not in the mounted `Path`. A mount point in `/Volumes` is removed together with the mount. `Mount#whenTerminated()` completes, so the app learns of it.
+A mount does not survive its extension process either. When the process dies, macOS removes the mount at once, and an operation in flight fails with "Input/output error". A mount point the app chose is a plain directory again, so whatever is written to it afterwards lands in that directory, not in the mounted `Path`. A mount point in `/Volumes` is removed together with the mount. `Mount#whenTerminated()` completes, so the app learns of it.
 
 Whatever ended the mount, `whenTerminated()` completes only once every operation still running on the mounted `Path` has returned. An operation that hangs holds it back.
 
