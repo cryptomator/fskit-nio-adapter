@@ -52,8 +52,8 @@ struct CacheValidityTests {
 		validity.claimDue().filter { $0.item === item }.map(\.action)
 	}
 
-	private static func admit(_ validity: inout CacheValidity<Item>, _ item: Item) -> CacheValidity<Item>.Admission {
-		validity.admit(item, nodeId: file)
+	private static func admit(_ validity: inout CacheValidity<Item>, _ item: Item, heldOpen: Bool = false) -> CacheValidity<Item>.Admission {
+		validity.admit(item, nodeId: file, heldOpen: heldOpen)
 	}
 
 	@Test func aRecordThatMatchesTheBaselineMakesNoRevokeDue() {
@@ -369,14 +369,15 @@ struct CacheValidityTests {
 		#expect(Self.admit(&validity, item) == .refuse)
 	}
 
-	@Test func anOpenTakesTheRevokeOfItsOwnItemOnlyAndOnlyOnce() {
+	@Test(arguments: [false, true])
+	func anOpenTakesTheRevokeOfItsOwnItemOnlyAndOnlyOnce(heldOpen: Bool) {
 		let item = Item()
 		var validity = Self.tracking(item)
 		validity.compare(Self.record(size: 11, generation: 11), .locked)
 
-		#expect(Self.admit(&validity, Item()) == .grant)
-		#expect(Self.admit(&validity, item) == .revoke)
-		#expect(Self.admit(&validity, item) == .refuse)
+		#expect(Self.admit(&validity, Item(), heldOpen: heldOpen) == .grant)
+		#expect(Self.admit(&validity, item, heldOpen: heldOpen) == .revoke)
+		#expect(Self.admit(&validity, item, heldOpen: heldOpen) == .refuse)
 		#expect(!Self.due(&validity))
 	}
 
@@ -388,7 +389,7 @@ struct CacheValidityTests {
 		#expect(Self.admit(&validity, item) == .grant)
 	}
 
-	@Test func aRevokedItemIsNeitherJudgedNorClaimedAgainUntilItIsReclaimed() {
+	@Test func aRevokedItemHeldOpenIsNeitherJudgedNorClaimedAgainUntilItIsReclaimed() {
 		let item = Item()
 		var validity = Self.tracking(item)
 		validity.compare(Self.record(size: 11, generation: 11), .locked)
@@ -399,9 +400,20 @@ struct CacheValidityTests {
 		validity.stale(Self.file)
 
 		#expect(!Self.due(&validity))
-		#expect(Self.admit(&validity, item) == .refuse)
+		#expect(Self.admit(&validity, item, heldOpen: true) == .refuse)
 		validity.reclaimed(Self.file)
 		#expect(Self.admit(&validity, item) == .grant)
+	}
+
+	@Test func anOpenOfARevokedItemThatNothingHoldsOpenRevokesItAgain() {
+		let item = Item()
+		var validity = Self.tracking(item)
+		validity.compare(Self.record(size: 11, generation: 11), .locked)
+		_ = validity.claimDue()
+		validity.revokeEnded(item, nodeId: Self.file, success: true)
+
+		#expect(Self.admit(&validity, item) == .revoke)
+		#expect(Self.admit(&validity, item) == .refuse)
 	}
 
 	@Test func aFailedRevokeIsDueAgain() {
@@ -431,7 +443,7 @@ struct CacheValidityTests {
 	}
 
 	@Test(arguments: [true, false])
-	func aRevokedItemThatALookupHandsOutAgainStaysRevoked(lookupFirst: Bool) {
+	func aRevokedItemHeldOpenThatALookupHandsOutAgainStaysRevoked(lookupFirst: Bool) {
 		let item = Item()
 		var validity = Self.tracking(item)
 		validity.compare(Self.record(size: 11, generation: 11), .locked)
@@ -446,7 +458,7 @@ struct CacheValidityTests {
 			validity.handedOut(item, Self.record(size: 11, generation: 12))
 		}
 
-		#expect(Self.admit(&validity, item) == .refuse)
+		#expect(Self.admit(&validity, item, heldOpen: true) == .refuse)
 		#expect(!Self.due(&validity))
 	}
 

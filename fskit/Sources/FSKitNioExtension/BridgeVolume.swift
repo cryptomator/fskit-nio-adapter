@@ -10,7 +10,7 @@ import os
 /// - Attributes and free space are populated under it, from the newest record by the server's generation, so that FSKit never takes an older record for the newest.
 /// - The handlers that hand out an item reply under it, and a reclaim tries the item under it, so that a reclaim never comes between handing out an item and FSKit counting it.
 /// - Every handler that sends a request holds a ticket of the attribute ledger from its start until it has populated, which keeps the records it may still populate.
-/// - Every record of a file or directory goes to its `CacheValidity` under it. A file that changed outside the volume is revoked: FSKit drops what it cached and looks the item up again once nothing holds it open. A directory that changed outside is invalidated: FSKit drops the names it cached in it and keeps the item. Releases before macOS 27.2.1 accept the call for a directory other than the root and drop nothing; their answer for the root was not checked. The root stops being tracked for the rest of the mount once FSKit refuses its invalidation with `kIOReturnBadArgument`, as macOS 27.2.1 does every time.
+/// - Every record of a file or directory goes to its `CacheValidity` under it. A file that changed outside the volume is revoked: FSKit drops what it cached and looks the item up again once nothing holds it open. FSKit keeps an item whose revoke came right after a lookup handed it out, and the next open revokes it again. A directory that changed outside is invalidated: FSKit drops the names it cached in it and keeps the item. Releases before macOS 27.2.1 accept the call for a directory other than the root and drop nothing; their answer for the root was not checked. The root stops being tracked for the rest of the mount once FSKit refuses its invalidation with `kIOReturnBadArgument`, as macOS 27.2.1 does every time.
 /// - A revoke or an invalidation is claimed under the lock and runs outside it: from a task of its own that the handler which found it does not wait for, or in the task that watches for changes. A revoke may also run within the open or upgrade that found it. An open or upgrade replies with its grant under the lock, in the section that finds no revoke of the item due, running or done, so that no revoke starts between that check and the grant.
 final class BridgeVolume: FSVolume, @unchecked Sendable {
 	private struct Statistics {
@@ -187,7 +187,7 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 		}
 	}
 
-	/// Drops what FSKit cached of a file whose revoke was claimed. FSKit reclaims the item once nothing holds it open, and looks its name up again. Called without the state lock.
+	/// Drops what FSKit cached of a file whose revoke was claimed. FSKit reclaims the item once nothing holds it open, and looks its name up again. It keeps the item instead when a lookup handed it out right before the revoke. Called without the state lock.
 	private func revoke(_ item: BridgeItem) {
 		let error = setCacheState(for: item, cacheMode: .none, coherencyType: .noCache, action: .revoke)
 		if let error {
@@ -704,7 +704,7 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 		}
 	}
 
-	/// Serves an open or an upgrade, which grants the kernel a cache of an item. The grant is replied under the state lock, in the section that finds the item current, which only the reply-handler form allows. A revoke that section finds due becomes the caller's: it runs the revoke outside the lock and refuses with `ESTALE`, as it does while a revoke of the item runs or after one ran.
+	/// Serves an open or an upgrade, which grants the kernel a cache of an item. The grant is replied under the state lock, in the section that finds the item current, which only the reply-handler form allows. A revoke that section finds due becomes the caller's, and so does another revoke of a revoked item that nothing holds open. It runs that revoke outside the lock and refuses with `ESTALE`, as it does while a revoke of the item runs, or once one ran and the item is held open.
 	///
 	/// - Parameters:
 	///   - prepare: Runs at once: checks the caller and returns the item, since the handler's arguments cannot go to the task that serves it.
@@ -755,7 +755,7 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 	/// - Parameter grant: Replies with the grant. It runs under the state lock if the kernel may cache the item.
 	private func admit(_ item: BridgeItem, grant: () -> Void = {}) -> CacheValidity<BridgeItem>.Admission {
 		let admission = state.withLockUnchecked { state in
-			let admission = state.validity.admit(item, nodeId: item.nodeId)
+			let admission = state.validity.admit(item, nodeId: item.nodeId, heldOpen: item.isOpen)
 			if admission == .grant {
 				grant()
 			}
