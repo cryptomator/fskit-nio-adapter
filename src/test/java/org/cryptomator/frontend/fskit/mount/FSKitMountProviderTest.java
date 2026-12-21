@@ -12,7 +12,6 @@ import org.cryptomator.frontend.fskit.protocol.Messages.CreateResponse;
 import org.cryptomator.frontend.fskit.protocol.Messages.Failure;
 import org.cryptomator.frontend.fskit.protocol.Messages.GetattrRequest;
 import org.cryptomator.frontend.fskit.protocol.Messages.NodeType;
-import org.cryptomator.integrations.common.IntegrationsLoader;
 import org.cryptomator.integrations.common.OperatingSystem;
 import org.cryptomator.integrations.mount.Mount;
 import org.cryptomator.integrations.mount.MountBuilder;
@@ -50,6 +49,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
@@ -454,10 +454,13 @@ public class FSKitMountProviderTest {
 		@Test
 		@DisplayName("the provider is registered as a MountService")
 		public void testRegistration() {
-			var loaded = IntegrationsLoader.loadSpecific(MountService.class, FSKitMountProvider.class.getName());
+			// not through IntegrationsLoader, which leaves out a provider for another operating system
+			FSKitMountProviderTest.class.getModule().addUses(MountService.class);
 
-			Assertions.assertTrue(loaded.isPresent());
-			Assertions.assertEquals("FSKit (Experimental)", loaded.get().displayName());
+			var registered = ServiceLoader.load(MountService.class).stream().filter(provider -> provider.type() == FSKitMountProvider.class).findFirst();
+
+			Assertions.assertTrue(registered.isPresent());
+			Assertions.assertEquals("FSKit (Experimental)", registered.get().get().displayName());
 		}
 
 		@Test
