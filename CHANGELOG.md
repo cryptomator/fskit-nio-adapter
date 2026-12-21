@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased](https://github.com/cryptomator/fskit-nio-adapter/compare/0.6.0...HEAD)
 ### Fixed
-* Entries that another process, such as a sync client, creates or removes directly in the vault's root show through the mount, as they do in a folder, on the macOS releases that allow it. See `KNOWN_LIMITATIONS.md`
+* Entries that another process, such as a sync client, creates or removes directly in the vault's root show through the mount, as they do in a folder, on the macOS releases that allow it. See `KNOWN_LIMITATIONS.md` ([#3](https://github.com/cryptomator/fskit-nio-adapter/pull/3))
 * The first open of a file that iCloud Drive had evicted and downloaded again no longer fails with "Stale NFS file handle", and writing to such a file is no longer refused ([cryptomator/cryptomator#4455](https://github.com/cryptomator/cryptomator/issues/4455), [#2](https://github.com/cryptomator/fskit-nio-adapter/pull/2))
 
 
