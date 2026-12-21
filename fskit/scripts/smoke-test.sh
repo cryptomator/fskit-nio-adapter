@@ -1404,9 +1404,9 @@ access() {
 	unmount_volume "$SCENARIO" "$MNT"
 }
 
-# Changes the backing store while the volume is mounted, against the rule for fixtures, as a sync client does. A plain directory is changed in place, except the file a writer holds, which is replaced through a rename. In the directory fresh, a file is created and one removed. A vault is changed by replacing a file's ciphertext through a rename, and by adding or removing a ciphertext. A change to the names in a directory other than the root makes the volume drop the names macOS cached in it, which macOS does from 27.2.1 on. So the checks of what a name created or removed outside shows run only there. The checks that the volume's own creates, links, removals and renames keep the names cached run on every release, but only from 27.2.1 on could a wrong invalidation fail them.
+# Changes the backing store while the volume is mounted, against the rule for fixtures, as a sync client does. A plain directory is changed in place, except the file a writer holds, which is replaced through a rename. In the directory fresh, a file is created and one removed. A vault is changed by replacing a file's ciphertext through a rename, and by adding or removing a ciphertext. On both, a file's modification time, in a vault its ciphertext's, is moved by less than a microsecond, as iCloud Drive moves it when it downloads a file again. A change to the names in a directory other than the root makes the volume drop the names macOS cached in it, which macOS does from 27.2.1 on. So the checks of what a name created or removed outside shows run only there. The checks that the volume's own creates, links, removals and renames keep the names cached run on every release, but only from 27.2.1 on could a wrong invalidation fail them.
 outside() {
-	local name names=(event listed read write removed held writer fresh/vanishes fresh/appears window/gone window/gone2 window/gone3 window/victim window/moved)
+	local name names=(event listed read write nudged removed held writer fresh/vanishes fresh/appears window/gone window/gone2 window/gone3 window/victim window/moved)
 	mkdir "$BACKING/fresh" "$BACKING/window"
 	for name in ${names:#*/appears} truncated; do
 		print -n "version two, which is longer" > "$BACKING/$name.txt"
@@ -1466,7 +1466,7 @@ keeps_cached() {
 
 # outside_rounds <plain|vault> <backing directory>
 outside_rounds() {
-	local kind="$1" sig="$SCENARIO_DIR/sig-$1" node kept read written early
+	local kind="$1" sig="$SCENARIO_DIR/sig-$1" node kept read written nudged early
 	integer offset holder from
 	mkdir -p "$sig"
 	mount_volume "$SCENARIO-$kind" "$kind" rw "$2" "$MNT" || return 0
@@ -1583,7 +1583,7 @@ outside_rounds() {
 	check "$kind: and the file holds every line written" content_is "$MNT/own.txt" $'one\ntwo\nthree\nfour'
 	unmount_volume "$SCENARIO-$kind" "$MNT"
 	mount_volume "$SCENARIO-$kind-nosource" "$kind" rw "$2" "$MNT" nosource || return 0
-	check "$kind: stat looks the files up" stat "$MNT/listed.txt" "$MNT/read.txt" "$MNT/write.txt" "$MNT/removed.txt" "$MNT/window/gone.txt"
+	check "$kind: stat looks the files up" stat "$MNT/listed.txt" "$MNT/read.txt" "$MNT/write.txt" "$MNT/nudged.txt" "$MNT/removed.txt" "$MNT/window/gone.txt"
 	if (( DIRECTORY_PURGE )); then
 		# the reply of each change carries the folder's record from before the change, which shows the removal. The invalidation runs once the change has replied.
 		remove_outside "$kind" window/gone.txt
@@ -1602,7 +1602,8 @@ outside_rounds() {
 	request sync "$SCENARIO"
 	read="$(node_of read.txt Lookup)"
 	written="$(node_of write.txt Lookup)"
-	check "$kind: the program's log shows read.txt and write.txt looked up" test -n "$read" -a -n "$written"
+	nudged="$(node_of nudged.txt Lookup)"
+	check "$kind: the program's log shows read.txt, write.txt and nudged.txt looked up" test -n "$read" -a -n "$written" -a -n "$nudged"
 	change_outside "$kind" listed.txt
 	check "$kind: without a source of changes, ls -l lists a file changed outside with its new size" lists_size_of "$MNT" listed.txt 11
 	# the listing's revoke runs once it has replied
@@ -1623,6 +1624,11 @@ outside_rounds() {
 	check "$kind: and closes the channel its OPEN opened" test "$(requests_between "stale-3-$kind" "stale-4-$kind" "CloseRequest[nodeId=$written,")" = 1
 	check "$kind: stat then shows the new size" shows_size_within "$MNT/write.txt" 11 1
 	check "$kind: and the new content stays" content_is "$MNT/write.txt" "version one"
+	check "$kind: the modification time of nudged.txt moves outside by 61 ns" nudge_outside "$kind" nudged.txt 61
+	mark "nudge-1-$kind"
+	check "$kind: an open for reading that finds the time moved by less than a microsecond succeeds" open_only read "$MNT/nudged.txt"
+	mark "nudge-2-$kind"
+	check "$kind: and its OPEN reached the file" test "$(requests_between "nudge-1-$kind" "nudge-2-$kind" "OpenRequest[nodeId=$nudged,")" = 1
 	if [[ "$kind" == plain ]]; then
 		check "$kind: cat reads truncated.txt" content_is "$MNT/truncated.txt" "version two, which is longer"
 		holder_truncate "$MNT/truncated.txt" 11 "$sig"
@@ -1736,6 +1742,22 @@ change_outside() {
 		ciphertext="$(cat "$SCENARIO_DIR/$2.ciphertext")" || return 1
 		cp "$SCENARIO_DIR/$2.v1" "${ciphertext:h}/.tmp" && touch "${ciphertext:h}/.tmp" && mv "${ciphertext:h}/.tmp" "$ciphertext"
 	fi
+}
+
+# nudge_outside <plain|vault> <name> <nanoseconds>: moves the modification time of a file, in a vault that of its ciphertext, by the nanoseconds, and fails unless the file then has that time
+nudge_outside() {
+	local file time moved
+	if [[ "$1" == plain ]]; then
+		file="$BACKING/$2"
+	else
+		file="$(cat "$SCENARIO_DIR/$2.ciphertext")" || return 1
+	fi
+	time="$(stat -f %Fm "$file")" || return 1
+	[[ "$time" == <->.<-> && ${#${time#*.}} == 9 ]] || return 1
+	moved=$(( ${time/./} + $3 ))
+	touch -m -d "$(date -u -r $(( moved / 1000000000 )) +%Y-%m-%dT%H:%M:%S).$(printf %09d $(( moved % 1000000000 )))Z" "$file" || return 1
+	time="$(stat -f %Fm "$file")" || return 1
+	[[ "${time/./}" == "$moved" ]]
 }
 
 remove_outside() {

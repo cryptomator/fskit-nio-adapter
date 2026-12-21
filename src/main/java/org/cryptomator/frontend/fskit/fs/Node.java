@@ -8,6 +8,8 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -74,9 +76,11 @@ final class Node {
 	}
 
 	/**
-	 * What tells a version of a file from another: a change in place moves its size or modification time, and a replacement through a rename its key. A change in place that keeps the size and restores the time goes unnoticed.
+	 * What tells a version of a file from another: a change in place moves its size or modification time, and a replacement through a rename its key. A change in place that keeps the size and sets the time back to less than a microsecond from the old one goes unnoticed.
 	 */
 	record Version(long size, FileTime modified, @Nullable Object fileKey) {
+
+		private static final Duration SAME_TIME = Duration.ofNanos(1000);
 
 		static Version of(BasicFileAttributes attributes) {
 			return new Version(attributes.size(), attributes.lastModifiedTime(), attributes.fileKey());
@@ -88,6 +92,15 @@ final class Node {
 		 */
 		Version after(BasicFileAttributes attributes, boolean sizeChanged) {
 			return new Version(sizeChanged ? attributes.size() : size, attributes.lastModifiedTime(), fileKey);
+		}
+
+		/**
+		 * iCloud Drive moves a file's modification time by up to about 120 ns when it downloads the file again, see {@code protocol/PROTOCOL.md}. Agrees with the extension's {@code Timestamp.isWithinMicrosecond}.
+		 *
+		 * @return Whether the other version is this one: of the same size and key, with modification times less than a microsecond apart
+		 */
+		boolean matches(Version other) {
+			return size == other.size && Objects.equals(fileKey, other.fileKey) && Duration.between(modified.toInstant(), other.modified.toInstant()).abs().compareTo(SAME_TIME) < 0;
 		}
 	}
 }

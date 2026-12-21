@@ -11,11 +11,21 @@ struct CacheValidityTests {
 		Attributes(type: type, mode: mode, size: size, nodeId: file, parentId: Messages.rootNodeId, modified: Timestamp(seconds: modified, nanos: 0), accessed: Timestamp(seconds: accessed, nanos: 0), created: Timestamp(seconds: 1, nanos: 0), generation: generation)
 	}
 
-	/// A validity that tracks `item`, handed out with a file of 3 bytes at generation 10.
-	private static func tracking(_ item: Item) -> CacheValidity<Item> {
+	/// A validity that tracks `item`, handed out at generation 10 with a record of 3 bytes and mode 0o644. The record has the given type, a file by default, and the given modification time, 100 s by default.
+	private static func tracking(_ item: Item, type: NodeType = .file, modified: Timestamp = Timestamp(seconds: 100, nanos: 0)) -> CacheValidity<Item> {
 		var validity = CacheValidity<Item>()
-		validity.handedOut(item, record(generation: 10))
+		validity.handedOut(item, record(type: type, modified: modified, generation: 10))
 		return validity
+	}
+
+	private static func record(type: NodeType = .file, modified: Timestamp, generation: UInt64) -> Attributes {
+		var attributes = record(type: type, generation: generation)
+		attributes.modified = modified
+		return attributes
+	}
+
+	private static func time(_ seconds: Int64, _ nanos: UInt32) -> Timestamp {
+		Timestamp(seconds: seconds, nanos: nanos)
 	}
 
 	private static func due(_ validity: inout CacheValidity<Item>) -> Bool {
@@ -77,6 +87,42 @@ struct CacheValidityTests {
 		validity.compare(Self.record(accessed: 500, generation: 11), .locked)
 
 		#expect(!Self.due(&validity))
+	}
+
+	/// Uses the pairs that `FileSystemOperationsTest.OpenReadWrite.testWriteAfterTimeMovedOutside` accepts.
+	@Test(arguments: [NodeType.file, .directory], [
+		(time(100, 0), time(100, 1)),
+		(time(100, 1), time(100, 0)),
+		(time(100, 0), time(100, 61)),
+		(time(100, 61), time(100, 0)),
+		(time(100, 0), time(100, 999)),
+		(time(100, 0), time(99, 999_999_001)),
+		(time(99, 999_999_999), time(100, 998))
+	])
+	func aModificationTimeLessThanAMicrosecondApartMakesNothingDue(type: NodeType, times: (baseline: Timestamp, modified: Timestamp)) {
+		let item = Item()
+		var validity = Self.tracking(item, type: type, modified: times.baseline)
+
+		validity.compare(Self.record(type: type, modified: times.modified, generation: 11), .locked)
+
+		#expect(Self.claimed(&validity, item).isEmpty)
+	}
+
+	/// Uses the pairs that `FileSystemOperationsTest.OpenReadWrite.testWriteAfterTimeMovedOutside` refuses, and pairs whose difference in nanoseconds does not fit into an `Int64`: times from 2023 and from 9999, and the farthest apart.
+	@Test(arguments: [NodeType.file, .directory], [
+		(time(100, 0), time(100, 1000)),
+		(time(100, 0), time(99, 999_999_000)),
+		(time(99, 999_999_999), time(100, 999)),
+		(time(1_700_000_000, 0), time(253_402_300_799, 0)),
+		(time(Int64.max, 0), time(Int64.min, 0))
+	])
+	func aModificationTimeAMicrosecondOrMoreApartMakesTheActionDue(type: NodeType, times: (baseline: Timestamp, modified: Timestamp)) {
+		let item = Item()
+		var validity = Self.tracking(item, type: type, modified: times.baseline)
+
+		validity.compare(Self.record(type: type, modified: times.modified, generation: 11), .locked)
+
+		#expect(Self.claimed(&validity, item) == [type == .directory ? .invalidate : .revoke])
 	}
 
 	@Test func aRecordOlderThanTheBaselineIsIgnored() {
