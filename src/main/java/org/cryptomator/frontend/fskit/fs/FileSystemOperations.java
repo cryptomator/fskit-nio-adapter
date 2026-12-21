@@ -1310,7 +1310,7 @@ public class FileSystemOperations implements Closeable {
 	}
 
 	/**
-	 * @return Whether the node's file is no longer its {@link Node#version version}
+	 * @return Whether the node's file is no longer its {@link Node#version version}, as {@link Node.Version#matches} tells
 	 * @throws NoSuchFileException If the path no longer resolves, as after its directory was renamed outside: the channel still reaches the file, but whether someone changed it at its new path cannot be told
 	 */
 	private boolean changedOutside(Node node) throws IOException {
@@ -1318,7 +1318,7 @@ public class FileSystemOperations implements Closeable {
 		if (version == null || node.unlinked) {
 			return false;
 		}
-		return !version.equals(Node.Version.of(readFileAttributes(node.path)));
+		return !version.matches(Node.Version.of(readFileAttributes(node.path)));
 	}
 
 	/**
@@ -1366,7 +1366,7 @@ public class FileSystemOperations implements Closeable {
 	}
 
 	/**
-	 * @return Whether the file of a node whose channel has write mode, read at the given path, is no longer its {@link Node#version version}. Its attributes are read also while the version is not known, so that a path that no longer resolves fails the request that saves all the same.
+	 * @return Whether the file of a node whose channel has write mode, read at the given path, is no longer its {@link Node#version version}, as {@link Node.Version#matches} tells. Its attributes are read also while the version is not known, so that a path that no longer resolves fails the request that saves all the same.
 	 */
 	private boolean changedBeforeSave(Node node, Path path) throws IOException {
 		if ((node.modes & Messages.MODE_WRITE) == 0 || node.unlinked) {
@@ -1374,7 +1374,7 @@ public class FileSystemOperations implements Closeable {
 		}
 		Node.Version version = node.version;
 		BasicFileAttributes read = readFileAttributes(path);
-		return version != null && !version.equals(Node.Version.of(read));
+		return version != null && !version.matches(Node.Version.of(read));
 	}
 
 	private static Set<OpenOption> openOptions(int modes) {

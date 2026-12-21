@@ -215,6 +215,14 @@ public class FileSystemOperationsTest {
 		return Files.writeString(root.resolve(name), content);
 	}
 
+	/**
+	 * Sets the modification time of a file outside the volume, and checks that the store keeps it to the nanosecond.
+	 */
+	private static void setTimeOutside(Path file, Instant time) throws IOException {
+		Files.setLastModifiedTime(file, FileTime.from(time));
+		Assertions.assertEquals(time, Files.getLastModifiedTime(file).toInstant());
+	}
+
 	private List<String> backingNames() throws IOException {
 		return backingNames(root);
 	}
@@ -1740,6 +1748,29 @@ public class FileSystemOperationsTest {
 			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
 		}
 
+		@ParameterizedTest(name = "moved by {0} ns")
+		@DisplayName("a file whose ciphertext's modification time moved outside while it was open takes a write and saves it at its close if the time moved by less than a microsecond, and refuses both with ESTALE otherwise")
+		@CsvSource({"61, false", "-999, false", "1000, true"})
+		public void testWriteAfterCiphertextTimeMovedOutside(long nanos, boolean refused) throws IOException {
+			Files.writeString(vault.getPath("/file.txt"), "0123456789");
+			long file = lookup(ROOT, "file.txt").nodeId();
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			Path ciphertext = ciphertext("file.txt");
+			setTimeOutside(ciphertext, Files.getLastModifiedTime(ciphertext).toInstant().plusNanos(nanos));
+
+			WriteRequest write = new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8)));
+			if (refused) {
+				assertStatus(Errno.ESTALE, write);
+				assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+			} else {
+				ok(write, WriteResponse.class);
+				ok(new CloseRequest(file, 0), CloseResponse.class);
+			}
+
+			Assertions.assertEquals(refused ? "0123456789" : "xy23456789", Files.readString(vault.getPath("/file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
 		@Test
 		@DisplayName("the volume's own writes, syncs, truncations, renames and changes of time, also through a temporary writer, leave a file in a vault writable")
 		public void testOwnChangesKeepFileWritable() throws IOException {
@@ -2774,6 +2805,46 @@ public class FileSystemOperationsTest {
 			assertStatus(Errno.ESTALE, new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8))));
 
 			Assertions.assertEquals("ABCDEFGHIJKL", Files.readString(root.resolve("file.txt")));
+		}
+
+		// the same pairs as CacheValidityTests.aModificationTimeLessThanAMicrosecondApartMakesNothingDue and aModificationTimeAMicrosecondOrMoreApartMakesTheActionDue, which add pairs whose difference in nanoseconds does not fit into 64 bits
+		@ParameterizedTest(name = "{0}.{1} to {2}.{3}")
+		@DisplayName("a file open for writing whose modification time moved outside by less than a microsecond takes a write, and refuses it with ESTALE once the time moved further")
+		@CsvSource({"100, 0, 100, 1, false", "100, 1, 100, 0, false", "100, 0, 100, 61, false", "100, 61, 100, 0, false", "100, 0, 100, 999, false", "100, 0, 99, 999999001, false", "99, 999999999, 100, 998, false", //
+				"100, 0, 100, 1000, true", "100, 0, 99, 999999000, true", "99, 999999999, 100, 999, true"})
+		public void testWriteAfterTimeMovedOutside(long seconds, long nanos, long movedSeconds, long movedNanos, boolean refused) throws IOException {
+			setTimeOutside(root.resolve("file.txt"), Instant.ofEpochSecond(seconds, nanos));
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			setTimeOutside(root.resolve("file.txt"), Instant.ofEpochSecond(movedSeconds, movedNanos));
+
+			WriteRequest request = new WriteRequest(file, 0, ByteBuffer.wrap("xy".getBytes(StandardCharsets.UTF_8)));
+			if (refused) {
+				assertStatus(Errno.ESTALE, request);
+			} else {
+				ok(request, WriteResponse.class);
+			}
+
+			Assertions.assertEquals(refused ? "0123456789" : "xy23456789", Files.readString(root.resolve("file.txt")));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
+		}
+
+		@ParameterizedTest(name = "moved by {0} ns")
+		@DisplayName("a file whose modification time moved outside after a write closes if it moved by less than a microsecond, and answers its close with ESTALE otherwise")
+		@CsvSource({"61, false", "-999, false", "1000, true", "-1000, true"})
+		public void testCloseAfterTimeMovedOutside(long nanos, boolean refused) throws IOException {
+			ok(new OpenRequest(file, READ | WRITE), OpenResponse.class);
+			write(file, 0, "xy");
+			Path path = root.resolve("file.txt");
+			setTimeOutside(path, Files.getLastModifiedTime(path).toInstant().plusNanos(nanos));
+
+			if (refused) {
+				assertStatus(Errno.ESTALE, new CloseRequest(file, 0));
+			} else {
+				ok(new CloseRequest(file, 0), CloseResponse.class);
+			}
+
+			Assertions.assertEquals("xy23456789", Files.readString(path));
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
 		}
 
 		@Test

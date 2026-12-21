@@ -1,6 +1,6 @@
 /// Decides when FSKit's cache of a file or directory is stale, because something else changed it in the backing store or the server refuses the item until FSKit forgets it, and who drops that cache.
 ///
-/// It keeps, for each file and directory item handed out, a baseline of what FSKit's cache provably holds. It starts as the record FSKit was handed with the item, the newest one at the time of the reply that handed it out, and moves by the fields that the volume's own changes set. Every other record of the item is compared with it. A difference in type, mode, size or modification time makes the item's action due: a revoke for a file, an invalidation of the names cached in it for a directory. The access time is left out, since reading changes it.
+/// It keeps, for each file and directory item handed out, a baseline of what FSKit's cache provably holds. It starts as the record FSKit was handed with the item, the newest one at the time of the reply that handed it out, and moves by the fields that the volume's own changes set. Every other record of the item is compared with it. A difference in type, mode, size or modification time makes the item's action due: a revoke for a file, an invalidation of the names cached in it for a directory. Modification times less than a microsecond apart count as the same. The access time is left out, since reading changes it.
 ///
 /// The server stamps every record with a generation, and a higher one means a later state. A record it read under the node's data lock, which each of the volume's own changes holds while it applies and samples, shows exactly the changes with a generation up to its own. For a directory, such a record also excludes the creates, links, removals and renames in it. A record it sampled without that lock may show a change in progress, partly applied, so one that arrives while the volume's own changes are in flight is judged only if it is newer than all of them. `PROTOCOL.md` lists which responses are read under the data lock.
 ///
@@ -273,7 +273,7 @@ public struct CacheValidity<Item: AnyObject> {
 		func differs(_ field: UInt8, _ differ: Bool) -> Bool {
 			fields & field == 0 && differ
 		}
-		guard record.type != baseline.type || differs(Messages.attributeMode, record.mode != baseline.mode) || differs(Messages.attributeSize, record.size != baseline.size) || differs(Messages.attributeModified, record.modified != baseline.modified) else {
+		guard record.type != baseline.type || differs(Messages.attributeMode, record.mode != baseline.mode) || differs(Messages.attributeSize, record.size != baseline.size) || differs(Messages.attributeModified, !record.modified.isWithinMicrosecond(of: baseline.modified)) else {
 			return
 		}
 		due.insert(record.nodeId)
@@ -314,3 +314,12 @@ public struct CacheValidity<Item: AnyObject> {
 }
 
 extension CacheValidity.Claimed: Sendable where Item: Sendable {}
+
+private extension Timestamp {
+	/// Whether the two times are less than a microsecond apart. The volume takes such times for the same modification time, since iCloud Drive moves a file's modification time by up to about 120 ns when it downloads the file again, see `protocol/PROTOCOL.md`.
+	///
+	/// Agrees with the server's `Node.Version.matches`.
+	func isWithinMicrosecond(of other: Timestamp) -> Bool {
+		((Int128(seconds) - Int128(other.seconds)) * 1_000_000_000 + Int128(nanos) - Int128(other.nanos)).magnitude < 1000
+	}
+}

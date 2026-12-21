@@ -6,8 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased](https://github.com/cryptomator/fskit-nio-adapter/compare/0.6.0...HEAD)
-
-No changes yet.
+### Fixed
+* The first open of a file that iCloud Drive had evicted and downloaded again no longer fails with "Stale NFS file handle", and writing to such a file is no longer refused ([cryptomator/cryptomator#4455](https://github.com/cryptomator/cryptomator/issues/4455))
 
 
 ## [0.6.0](https://github.com/cryptomator/fskit-nio-adapter/releases/tag/0.6.0) - 2026-12-03
