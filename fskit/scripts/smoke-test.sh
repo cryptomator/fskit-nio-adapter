@@ -46,6 +46,8 @@ OPT_IN_SCENARIOS=(access)
 # macOS drops the names it cached in a directory on request from 27.2.1 on
 autoload -Uz is-at-least
 is-at-least 27.2.1 "$(sw_vers -productVersion)" && DIRECTORY_PURGE=1 || DIRECTORY_PURGE=0
+# and those it cached in the volume's root from 27.3 on
+is-at-least 27.3 "$(sw_vers -productVersion)" && ROOT_PURGE=1 || ROOT_PURGE=0
 
 usage() {
 	echo "usage: smoke-test.sh [--stop-on-failure] [scenario ...]" >&2
@@ -1404,11 +1406,11 @@ access() {
 	unmount_volume "$SCENARIO" "$MNT"
 }
 
-# Changes the backing store while the volume is mounted, against the rule for fixtures, as a sync client does. A plain directory is changed in place, except the file a writer holds, which is replaced through a rename. In the directory fresh, a file is created and one removed. A vault is changed by replacing a file's ciphertext through a rename, and by adding or removing a ciphertext. On both, a file's modification time, in a vault its ciphertext's, is moved by less than a microsecond, as iCloud Drive moves it when it downloads a file again. A change to the names in a directory other than the root makes the volume drop the names macOS cached in it, which macOS does from 27.2.1 on. So the checks of what a name created or removed outside shows run only there. The checks that the volume's own creates, links, removals and renames keep the names cached run on every release, but only from 27.2.1 on could a wrong invalidation fail them.
+# Changes the backing store while the volume is mounted, against the rule for fixtures, as a sync client does. A plain directory is changed in place, except the file a writer holds, which is replaced through a rename. In the directory fresh and in the root, a file is created and one removed. A vault is changed by replacing a file's ciphertext through a rename, and by adding or removing a ciphertext. On both, a file's modification time, in a vault its ciphertext's, is moved by less than a microsecond, as iCloud Drive moves it when it downloads a file again. A change to the names in a directory makes the volume drop the names macOS cached in it. macOS does so from 27.2.1 on, and in the root from 27.3 on, so the checks of what a name created or removed outside shows run only on those releases. The checks that the volume's own creates, links, removals and renames keep the names cached run on every release. Only on those releases could a wrong invalidation fail them.
 outside() {
-	local name names=(event listed read write nudged removed held writer fresh/vanishes fresh/appears window/gone window/gone2 window/gone3 window/victim window/moved)
+	local name names=(event listed read write nudged removed held writer vanishes appears root-gone fresh/vanishes fresh/appears window/gone window/gone2 window/gone3 window/victim window/moved)
 	mkdir "$BACKING/fresh" "$BACKING/window"
-	for name in ${names:#*/appears} truncated; do
+	for name in ${names:#*appears} truncated; do
 		print -n "version two, which is longer" > "$BACKING/$name.txt"
 	done
 	own_directories "$BACKING"
@@ -1416,7 +1418,8 @@ outside() {
 	BACKING="$SCENARIO_DIR/vault"
 	mkdir "$BACKING"
 	prepare_vault_versions $names || return 0
-	# fresh/appears.txt is created outside by putting its kept ciphertext back
+	# appears.txt and fresh/appears.txt are created outside by putting their kept ciphertexts back
+	remove_outside vault appears.txt
 	remove_outside vault fresh/appears.txt
 	mount_volume "$SCENARIO-prepare-3" vault rw "$BACKING" "$MNT" || return 0
 	check "the vault holds the directories for the volume's own changes" own_directories "$MNT"
@@ -1427,49 +1430,99 @@ outside() {
 # the directories in which the volume makes one change each, each holding a file named after it that macOS keeps cached
 OWN_DIRECTORIES=(own-create own-link own-remove own-rename own-from own-to)
 
-# own_directories <directory>: creates the directories of OWN_DIRECTORIES in it, with the files the changes act on
+# own_directories <directory>: creates the directories of OWN_DIRECTORIES in it, with the files the changes act on, and primed-root in it
 own_directories() {
 	local directory
 	for directory in $OWN_DIRECTORIES; do
 		mkdir "$1/$directory" && : > "$1/$directory/primed-$directory" || return 1
 	done
-	: > "$1/own-remove/gone.txt" && : > "$1/own-rename/a.txt" && : > "$1/own-from/moved.txt"
+	: > "$1/primed-root" && : > "$1/own-remove/gone.txt" && : > "$1/own-rename/a.txt" && : > "$1/own-from/moved.txt"
 }
 
-# own_name_changes <mount point>: creates a file, a link, removes a file, renames a file within its directory and moves one to another, each in a directory of its own
+# own_name_changes <mount point>: creates a file, a link, removes a file, renames a file within its directory and moves one to another, each in a directory of its own, and creates a file in the root
 own_name_changes() {
-	echo_to created "$1/own-create/created.txt" && ln -s primed-own-link "$1/own-link/link" && rm "$1/own-remove/gone.txt" && mv "$1/own-rename/a.txt" "$1/own-rename/b.txt" && mv "$1/own-from/moved.txt" "$1/own-to/moved.txt"
+	echo_to created "$1/own-root.txt" && echo_to created "$1/own-create/created.txt" && ln -s primed-own-link "$1/own-link/link" && rm "$1/own-remove/gone.txt" && mv "$1/own-rename/a.txt" "$1/own-rename/b.txt" && mv "$1/own-from/moved.txt" "$1/own-to/moved.txt"
 }
 
-# stat_primed <mount point>: stats the file named after each directory of OWN_DIRECTORIES
+# stat_primed <mount point>: stats the file named after each directory of OWN_DIRECTORIES, and primed-root in the root
 stat_primed() {
 	local directory
+	stat "$1/primed-root" > /dev/null || return 1
 	for directory in $OWN_DIRECTORIES; do
 		stat "$1/$directory/primed-$directory" > /dev/null || return 1
 	done
 }
 
-# keeps_cached <directory> <first mark> <second mark>: the program's log shows no lookup of primed-<directory> in that directory between the marks
+# keeps_cached <directory, empty for the root> <first mark> <second mark>: the program's log shows no lookup of primed-<directory> in that directory, or of primed-root in the root, between the marks
 keeps_cached() {
-	local node count
-	node="$(node_of "$1" Lookup)"
-	if [[ -z "$node" ]]; then
-		print -r -- "the log shows no lookup of $1"
-		return 1
+	local node=2 count
+	if [[ -n "$1" ]]; then
+		node="$(node_of "$1" Lookup)"
+		if [[ -z "$node" ]]; then
+			print -r -- "the log shows no lookup of $1"
+			return 1
+		fi
 	fi
-	count="$(requests_between "$2" "$3" "LookupRequest[parentId=$node, name=primed-$1]")" || return 1
+	count="$(requests_between "$2" "$3" "LookupRequest[parentId=$node, name=primed-${1:-root}]")" || return 1
 	if [[ "$count" != 0 ]]; then
 		print -r -- "${count:-the log shows no marks}"
 		return 1
 	fi
 }
 
+# appear_and_vanish <plain|vault> <directory, empty for the root> <whether macOS drops the names cached there> <the first release seen to drop them>: creates a name outside after a stat found it missing, and removes one outside after a stat found it. Checks what stat shows then only where macOS drops the names cached there, and that a CHANGES response named the directory everywhere.
+appear_and_vanish() {
+	local kind="$1" prefix="${2:+$2/}" where="${2:-the root}" node=2
+	integer offset
+	check_fails "$kind: stat looks up ${prefix}appears.txt while it is missing" "No such file or directory" stat "$MNT/${prefix}appears.txt"
+	check "$kind: stat looks up ${prefix}vanishes.txt" stat "$MNT/${prefix}vanishes.txt"
+	if [[ -n "$2" ]]; then
+		request sync "$SCENARIO"
+		node="$(node_of "$2" Lookup)"
+		check "$kind: the program's log shows $2 looked up" test -n "$node"
+	fi
+	offset=$(wc -c < "$PROGRAM_LOG")
+	change_outside "$kind" "${prefix}appears.txt"
+	if (( $3 )); then
+		check "$kind: stat finds a name created outside in $where after it was looked up while missing, within 3 s" found_within "$MNT/${prefix}appears.txt" 3
+		check "$kind: and cat reads it" content_is "$MNT/${prefix}appears.txt" "version one"
+	fi
+	check "$kind: a CHANGES response named $where" await_changes_reported "$node" $offset
+	# lets the invalidation for the creation finish, which would otherwise show the removal as well and prove nothing
+	sleep 1
+	check "$kind: stat looks up ${prefix}vanishes.txt again" stat "$MNT/${prefix}vanishes.txt"
+	remove_outside "$kind" "${prefix}vanishes.txt"
+	if (( $3 )); then
+		check "$kind: stat of a file removed outside in $where fails with No such file or directory within 3 s" gone_within "$MNT/${prefix}vanishes.txt" 3
+	else
+		print -r -- "        macOS $(sw_vers -productVersion) is older than $4, the first release seen to drop the names cached in ${${2:+a directory}:-the root}, so what names created or removed outside there show is not checked"
+	fi
+}
+
+# refused_once <start> <PID> ...: FSKit refused at most one cache state of the extension processes with kIOReturnBadArgument since the start. macOS 27.2.1 refuses every one for the root, and the extension stops tracking the root after the first. The PIDs include every process the mount started, since the first mount after the test host app was installed can start an idle one beside its own.
+refused_once() {
+	local start="$1" output
+	integer count
+	shift
+	output="$(/usr/bin/log show --style compact --start "$start" --predicate "processID IN {${(j:, :)@}} AND composedMessage CONTAINS \"setCacheStateWithLiveFH failed with status -536870206\"")" || return 1
+	count=${#${(M)${(f)output}:#*status -536870206*}}
+	if (( count > 1 )); then
+		print -r -- "FSKit refused $count cache states"
+		return 1
+	fi
+}
+
 # outside_rounds <plain|vault> <backing directory>
 outside_rounds() {
-	local kind="$1" sig="$SCENARIO_DIR/sig-$1" node kept read written nudged early
+	local kind="$1" sig="$SCENARIO_DIR/sig-$1" node kept read written nudged early start
+	local -a before pids
 	integer offset holder from
 	mkdir -p "$sig"
+	start="$(date '+%Y-%m-%d %H:%M:%S')"
+	before=($(extension_pids))
 	mount_volume "$SCENARIO-$kind" "$kind" rw "$2" "$MNT" || return 0
+	pids=($(extension_pids))
+	pids=(${pids:|before})
 	cat "$MNT/event.txt" > /dev/null
 	request sync "$SCENARIO"
 	node="$(node_of event.txt Lookup)"
@@ -1479,27 +1532,8 @@ outside_rounds() {
 	check "$kind: stat shows a change made outside within 3 s" shows_size_within "$MNT/event.txt" 11 3
 	check "$kind: a CHANGES response named the file with its new size" changes_reported "$node" $offset 11
 	check "$kind: cat then shows the new content" content_is "$MNT/event.txt" "version one"
-	check_fails "$kind: stat looks up fresh/appears.txt while it is missing" "No such file or directory" stat "$MNT/fresh/appears.txt"
-	check "$kind: stat looks up fresh/vanishes.txt" stat "$MNT/fresh/vanishes.txt"
-	request sync "$SCENARIO"
-	node="$(node_of fresh Lookup)"
-	check "$kind: the program's log shows fresh looked up" test -n "$node"
-	offset=$(wc -c < "$PROGRAM_LOG")
-	change_outside "$kind" fresh/appears.txt
-	if (( DIRECTORY_PURGE )); then
-		check "$kind: stat finds a name created outside after it was looked up while missing, within 3 s" found_within "$MNT/fresh/appears.txt" 3
-		check "$kind: and cat reads it" content_is "$MNT/fresh/appears.txt" "version one"
-	fi
-	check "$kind: a CHANGES response named the directory" await_changes_reported "$node" $offset
-	# lets the invalidation for the creation finish, which would otherwise show the removal as well and prove nothing
-	sleep 1
-	check "$kind: stat looks up fresh/vanishes.txt again" stat "$MNT/fresh/vanishes.txt"
-	remove_outside "$kind" fresh/vanishes.txt
-	if (( DIRECTORY_PURGE )); then
-		check "$kind: stat of a file removed outside fails with No such file or directory within 3 s" gone_within "$MNT/fresh/vanishes.txt" 3
-	else
-		print -r -- "        macOS $(sw_vers -productVersion) is older than 27.2.1, the first release seen to drop the names cached in a directory, so what names created or removed outside show is not checked"
-	fi
+	appear_and_vanish "$kind" fresh $DIRECTORY_PURGE 27.2.1
+	appear_and_vanish "$kind" "" $ROOT_PURGE 27.3
 	holder_read "$MNT/held.txt" "$sig"
 	holder=$!
 	await_file "$sig/ready" || return 0
@@ -1555,15 +1589,15 @@ outside_rounds() {
 	sleep 1
 	check "$kind: stat looks up a file in each directory the volume changes" stat_primed "$MNT"
 	mark "own-dirs-1-$kind"
-	check "$kind: the volume creates a file, a link, removes, renames and moves, each in a directory of its own" own_name_changes "$MNT"
+	check "$kind: the volume creates a file, a link, removes, renames and moves, each in a directory of its own, and creates a file in the root" own_name_changes "$MNT"
 	# an invalidation that an own change caused by mistake runs only after its reply: give it time to show in the stats below
 	sleep 0.5
 	check "$kind: stat finds the file in each directory again" stat_primed "$MNT"
 	mark "own-dirs-2-$kind"
 	request sync "$SCENARIO"
 	local directory
-	for directory in $OWN_DIRECTORIES; do
-		check "$kind: macOS keeps the names cached in $directory" keeps_cached "$directory" "own-dirs-1-$kind" "own-dirs-2-$kind"
+	for directory in $OWN_DIRECTORIES ""; do
+		check "$kind: macOS keeps the names cached in ${directory:-the root}" keeps_cached "$directory" "own-dirs-1-$kind" "own-dirs-2-$kind"
 	done
 	mark "own-1-$kind"
 	check "$kind: the volume writes, appends, changes a mode, renames and removes" own_changes "$MNT"
@@ -1581,9 +1615,19 @@ outside_rounds() {
 	# FSKit passes on an open for writing of an item open for reading
 	check "$kind: an open for writing while a reader holds the file succeeds" holding_open "$MNT/own.txt" append_to four "$MNT/own.txt"
 	check "$kind: and the file holds every line written" content_is "$MNT/own.txt" $'one\ntwo\nthree\nfour'
+	if (( ${#pids} )); then
+		check "$kind: FSKit refused at most one cache state of the root" refused_once "$start" $pids
+	else
+		fail "$kind: the mount started an extension process" "the extension processes are the ones from before the mount"
+	fi
 	unmount_volume "$SCENARIO-$kind" "$MNT"
 	mount_volume "$SCENARIO-$kind-nosource" "$kind" rw "$2" "$MNT" nosource || return 0
-	check "$kind: stat looks the files up" stat "$MNT/listed.txt" "$MNT/read.txt" "$MNT/write.txt" "$MNT/nudged.txt" "$MNT/removed.txt" "$MNT/window/gone.txt"
+	check "$kind: stat looks the files up" stat "$MNT/listed.txt" "$MNT/read.txt" "$MNT/write.txt" "$MNT/nudged.txt" "$MNT/removed.txt" "$MNT/root-gone.txt" "$MNT/window/gone.txt"
+	if (( ROOT_PURGE )); then
+		remove_outside "$kind" root-gone.txt
+		check "$kind: the volume creates a file in the root right after a file there was removed outside" echo_to created "$MNT/root-created.txt"
+		check "$kind: without a source of changes, stat of the file removed outside in the root then fails with No such file or directory" gone_within "$MNT/root-gone.txt" 1
+	fi
 	if (( DIRECTORY_PURGE )); then
 		# the reply of each change carries the folder's record from before the change, which shows the removal. The invalidation runs once the change has replied.
 		remove_outside "$kind" window/gone.txt
