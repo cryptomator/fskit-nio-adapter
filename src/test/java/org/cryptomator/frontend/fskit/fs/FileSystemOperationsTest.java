@@ -1564,8 +1564,8 @@ public class FileSystemOperationsTest {
 			replaceCiphertext(ciphertext, versionOne);
 
 			ChangesResponse response = changes(source, true);
-			Assertions.assertEquals(List.of(file), response.attributes().stream().map(Attributes::nodeId).toList());
-			Assertions.assertEquals(11, response.attributes().getFirst().size());
+			Assertions.assertEquals(List.of(ROOT, file), response.attributes().stream().map(Attributes::nodeId).sorted().toList());
+			Assertions.assertEquals(11, response.attributes().stream().filter(record -> record.nodeId() == file).findFirst().orElseThrow().size());
 		}
 
 		@Test
@@ -5040,7 +5040,7 @@ public class FileSystemOperationsTest {
 		}
 
 		@Test
-		@DisplayName("waits for a signal, then reports every held file, link and directory, changed or not, and nothing only listed and not the root")
+		@DisplayName("waits for a signal, then reports the root and every held file, link and directory, changed or not, and nothing only listed")
 		public void testReportsHeldNodes() throws Exception {
 			backing("changed.txt", "one");
 			backing("unchanged.txt", "one");
@@ -5052,20 +5052,23 @@ public class FileSystemOperationsTest {
 			long link = ok(new SymlinkRequest(ROOT, "link", "changed.txt"), SymlinkResponse.class).attributes().nodeId();
 			long dir = lookup(ROOT, "dir").nodeId();
 			readdir(ROOT, 0, 0, true);
+			Files.setLastModifiedTime(root, FileTime.from(Instant.ofEpochSecond(past.seconds())));
 			Future<Response> changes = changes();
 			assertWaits(changes);
 
 			backing("changed.txt", "two, longer");
 			backing("dir/created.txt", "");
+			backing("created.txt", "");
 			source.signal();
 
 			Map<Long, Attributes> records = records(changes);
-			Assertions.assertEquals(Set.of(changed, unchanged, link, dir), records.keySet());
+			Assertions.assertEquals(Set.of(ROOT, changed, unchanged, link, dir), records.keySet());
 			Assertions.assertEquals(11, records.get(changed).size());
 			Assertions.assertEquals(3, records.get(unchanged).size());
 			Assertions.assertEquals(state(getattr(changed)), state(records.get(changed)));
 			// the size of a small directory stays as it is on some file systems, as ext4
 			Assertions.assertNotEquals(past, records.get(dir).modified());
+			Assertions.assertNotEquals(past, records.get(ROOT).modified());
 			assertWaits(changes());
 		}
 
@@ -5087,7 +5090,7 @@ public class FileSystemOperationsTest {
 			source.signal();
 
 			Map<Long, Attributes> records = records(changes);
-			Assertions.assertEquals(Set.of(swapped), records.keySet());
+			Assertions.assertEquals(Set.of(ROOT, swapped), records.keySet());
 			Assertions.assertEquals(NodeType.SYMLINK, records.get(swapped).type());
 		}
 
@@ -5106,8 +5109,8 @@ public class FileSystemOperationsTest {
 			source.signal();
 			release.countDown();
 
-			Assertions.assertEquals(Set.of(file), records(first).keySet());
-			Assertions.assertEquals(Set.of(file), records(changes()).keySet());
+			Assertions.assertEquals(Set.of(ROOT, file), records(first).keySet());
+			Assertions.assertEquals(Set.of(ROOT, file), records(changes()).keySet());
 			assertWaits(changes());
 		}
 
@@ -5142,8 +5145,8 @@ public class FileSystemOperationsTest {
 		@Test
 		@DisplayName("a response holds no more records than fit into a frame, and the rest follow at once")
 		public void testPages() throws Exception {
-			Set<Long> held = new HashSet<>();
-			for (int i = 0; i <= ChangesResponse.CAPACITY; i++) {
+			Set<Long> held = new HashSet<>(Set.of(ROOT));
+			for (int i = 0; i < ChangesResponse.CAPACITY; i++) {
 				backing("file-" + i, "");
 				held.add(lookup(ROOT, "file-" + i).nodeId());
 			}
@@ -5182,12 +5185,12 @@ public class FileSystemOperationsTest {
 			Future<Response> first = changes();
 			source.signal();
 
-			Assertions.assertEquals(Set.of(other), records(first).keySet());
+			Assertions.assertEquals(Set.of(ROOT, other), records(first).keySet());
 			Future<Response> second = changes();
 			assertWaits(second);
 			ops.beforeReadingAttributes = _ -> {};
 			source.signal();
-			Assertions.assertEquals(Set.of(failing, other), records(second).keySet());
+			Assertions.assertEquals(Set.of(ROOT, failing, other), records(second).keySet());
 			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
 		}
 
@@ -5227,7 +5230,7 @@ public class FileSystemOperationsTest {
 			ok(new ForgetRequest(forgotten, 1), ForgetResponse.class);
 			release.countDown();
 
-			Assertions.assertEquals(Set.of(other), records(changes).keySet());
+			Assertions.assertEquals(Set.of(ROOT, other), records(changes).keySet());
 			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
 		}
 

@@ -67,11 +67,10 @@ final class NodeTable {
 	}
 
 	/**
-	 * @return The nodes other than the root that the kernel references and whose entries exist. Taking the snapshot adds no reference.
+	 * @return The nodes that the kernel references and whose entries exist, the root included. Taking the snapshot adds no reference.
 	 */
 	synchronized List<Node> heldSnapshot() {
-		// macOS refuses to drop what it cached of the root, so a record of it would change nothing
-		return nodesById.values().stream().filter(node -> node.lookups > 0 && node.id != Messages.ROOT_NODE_ID && !node.unlinked).toList();
+		return nodesById.values().stream().filter(node -> node.lookups > 0 && !node.unlinked).toList();
 	}
 
 	/**

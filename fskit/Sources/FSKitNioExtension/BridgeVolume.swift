@@ -10,7 +10,7 @@ import os
 /// - Attributes and free space are populated under it, from the newest record by the server's generation, so that FSKit never takes an older record for the newest.
 /// - The handlers that hand out an item reply under it, and a reclaim tries the item under it, so that a reclaim never comes between handing out an item and FSKit counting it.
 /// - Every handler that sends a request holds a ticket of the attribute ledger from its start until it has populated, which keeps the records it may still populate.
-/// - Every record of a file or directory goes to its `CacheValidity` under it. A file that changed outside the volume is revoked: FSKit drops what it cached and looks the item up again once nothing holds it open. A directory that changed outside is invalidated: FSKit drops the names it cached in it and keeps the item. Releases before macOS 27.2.1 accept the call and drop nothing. The root is left out, since FSKit refuses to drop what it cached of it.
+/// - Every record of a file or directory goes to its `CacheValidity` under it. A file that changed outside the volume is revoked: FSKit drops what it cached and looks the item up again once nothing holds it open. A directory that changed outside is invalidated: FSKit drops the names it cached in it and keeps the item. Releases before macOS 27.2.1 accept the call for a directory other than the root and drop nothing; their answer for the root was not checked. The root stops being tracked for the rest of the mount once FSKit refuses its invalidation with `kIOReturnBadArgument`, as macOS 27.2.1 does every time.
 /// - A revoke or an invalidation is claimed under the lock and runs outside it: from a task of its own that the handler which found it does not wait for, or in the task that watches for changes. A revoke may also run within the open or upgrade that found it. An open or upgrade replies with its grant under the lock, in the section that finds no revoke of the item due, running or done, so that no revoke starts between that check and the grant.
 final class BridgeVolume: FSVolume, @unchecked Sendable {
 	private struct Statistics {
@@ -28,6 +28,8 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 	}
 
 	private static let blockSize = 4096
+	/// What macOS 27.2.1 answers to every cache state for the root.
+	private static let refusedForRoot = Int(kIOReturnBadArgument)
 
 	private let logger = Logger(subsystem: "org.cryptomator.fskit", category: "BridgeVolume")
 	private let client: BridgeClient
@@ -194,13 +196,21 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 		state.withLockUnchecked { $0.validity.revokeEnded(item, nodeId: item.nodeId, success: error == nil) }
 	}
 
-	/// Drops the names FSKit cached in a directory whose invalidation was claimed, so that the next path walk looks them up again. FSKit keeps the item. A failed invalidation is due again and runs with the next handler or the next changes. Called without the state lock.
+	/// Drops the names FSKit cached in a directory whose invalidation was claimed, so that the next path walk looks them up again. FSKit keeps the item. A failed invalidation is due again and runs with the next handler or the next changes. A refusal of the root with `kIOReturnBadArgument` stops its tracking instead, since FSKit then refuses every later invalidation of it as well. Called without the state lock.
 	private func invalidate(_ item: BridgeItem) {
 		let error = setCacheState(for: item, cacheMode: .none, coherencyType: .noCache, action: .invalidate)
-		if let error {
+		var refused = false
+		if let error = error as NSError? {
 			logger.debug("Failed to invalidate node \(item.nodeId, privacy: .public): \(String(describing: error), privacy: .public)")
+			refused = item.nodeId == Messages.rootNodeId && error.domain == NSOSStatusErrorDomain && error.code == Self.refusedForRoot
 		}
-		state.withLockUnchecked { $0.validity.invalidationEnded(item, nodeId: item.nodeId, success: error == nil) }
+		state.withLockUnchecked { state in
+			if refused {
+				state.validity.reclaimed(item.nodeId)
+			} else {
+				state.validity.invalidationEnded(item, nodeId: item.nodeId, success: error == nil)
+			}
+		}
 	}
 
 	/// Asks the server for changes made outside the volume, and revokes the files and invalidates the directories they concern. Ends once the server has no source of them or the connection is lost, as at every unmount. Holds no ticket of the ledger, since it populates nothing.
@@ -374,11 +384,16 @@ extension BridgeVolume: FSVolume.Handler {
 	func activateVolume(options: FSTaskOptions) async throws -> FSActivateResult {
 		let result = try await serve {
 			let response = try await client.request(StatfsRequest())
+			let root = try? await client.request(GetattrRequest(nodeId: Messages.rootNodeId))
 			return try state.withLockUnchecked { state in
 				state.statistics.totalBytes = response.totalBytes
 				_ = newestUsableBytes(response.freeSpace, &state)
-				// handed out without a record, so that CacheValidity does not track it: FSKit refuses every cache state for the root (kIOReturnBadArgument)
-				return try required(FSActivateResult(rootItem: state.items.item(for: Messages.rootNodeId)))
+				let item = state.items.item(for: Messages.rootNodeId)
+				// the root's baseline, since no lookup hands the root out. A failed read leaves the root untracked and does not fail the mount.
+				if let root {
+					_ = handedOut(item, root.attributes, &state)
+				}
+				return try required(FSActivateResult(rootItem: item))
 			}
 		}
 		Task.detached {

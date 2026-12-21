@@ -158,7 +158,7 @@ public class NodeTableTest {
 	}
 
 	@Test
-	@DisplayName("the held snapshot holds the files, links and directories a lookup holds, and not the root, nothing only listed, unlinked or forgotten")
+	@DisplayName("the held snapshot holds the root and the files, links and directories a lookup holds, and nothing only listed, unlinked or forgotten")
 	public void testHeldSnapshot() throws IOException {
 		Node file = nodes.hold(ROOT.resolve("file"), NodeType.FILE, root);
 		Node link = nodes.hold(ROOT.resolve("link"), NodeType.SYMLINK, root);
@@ -170,8 +170,8 @@ public class NodeTableTest {
 		List<Node> snapshot = nodes.heldSnapshot();
 		nodes.hold(ROOT.resolve("later"), NodeType.FILE, root);
 
-		Assertions.assertEquals(Set.of(file, link, dir), Set.copyOf(snapshot));
-		Assertions.assertEquals(3, snapshot.size());
+		Assertions.assertEquals(Set.of(root, file, link, dir), Set.copyOf(snapshot));
+		Assertions.assertEquals(4, snapshot.size());
 	}
 
 	@Test
