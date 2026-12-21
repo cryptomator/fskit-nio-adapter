@@ -5,7 +5,7 @@ import os
 
 /// Forwards the operations it supports to the server of the mount.
 ///
-/// Handlers run concurrently, each awaiting its own requests. One lock guards the volume's state: the items handed to FSKit with their lookups, the newest attributes and free space seen, what FSKit's cache of each file and directory holds, and the volume's statistics. No request is sent and no cache state is set while it is held.
+/// Handlers run concurrently, each awaiting its own requests. One lock guards the volume's state: the items handed to FSKit with their lookups and which of them FSKit holds open, the newest attributes and free space seen, what FSKit's cache of each file and directory holds, and the volume's statistics. No request is sent and no cache state is set while it is held.
 ///
 /// - Attributes and free space are populated under it, from the newest record by the server's generation, so that FSKit never takes an older record for the newest.
 /// - The handlers that hand out an item reply under it, and a reclaim tries the item under it, so that a reclaim never comes between handing out an item and FSKit counting it.
@@ -19,10 +19,9 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 	}
 
 	private struct State {
-		var items = ItemTable(make: BridgeItem.init(nodeId:))
+		var items = HandedOutItems(make: BridgeItem.init(nodeId:))
 		var ledger = AttributeLedger()
 		var statistics = Statistics()
-		var validity = CacheValidity<BridgeItem>()
 		/// Replies to an unmount, made once no handler holds a ticket.
 		var awaitingIdle: [@Sendable () -> Void] = []
 	}
@@ -89,17 +88,17 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 	/// Maps what an operation threw to the error FSKit expects. If the server no longer finds the item the operation was for, or refuses it as stale, its revoke or invalidation is due.
 	private func failure(_ error: any Error, for item: BridgeItem?) -> any Error {
 		if let item, let status = (error as? StatusError)?.status, status == ENOENT || status == ESTALE {
-			state.withLockUnchecked { $0.validity.stale(item.nodeId) }
+			state.withLockUnchecked { $0.items.validity.stale(item.nodeId) }
 		}
 		return fsError(error)
 	}
 
-	/// Serves a handler that hands out an item. It replies under the state lock, which only the reply-handler form allows. FSKit counts a returned item once the reply is made, so neither a reclaim of the item nor a lookup of it may come between.
+	/// Serves a handler that hands out an item. It replies with the item under the state lock, which only the reply-handler form allows. FSKit counts a returned item once the reply is made, so neither a reclaim of the item nor a lookup of it may come between.
 	///
 	/// - Parameters:
 	///   - prepare: Runs at once, under the handler's ticket: checks what needs no request and returns what the request needs, since the handler's arguments cannot go to the task that sends it.
-	///   - operation: Sends the request and returns how to build the result from the state.
-	private func serveItem<Prepared: Sendable, Result>(_ reply: @escaping @Sendable (Result?, (any Error)?) -> Void, prepare: () throws -> Prepared, _ operation: @escaping @Sendable (Prepared) async throws -> (inout State) throws -> Result?) {
+	///   - operation: Sends the request and returns the node its reply hands out, whose lookup the server counted, and how to build the result from the state. A build that returns `nil` is answered with `EIO`. FSKit then never received the item, so its lookup goes back to the server in a `FORGET`.
+	private func serveItem<Prepared: Sendable, Result>(_ reply: @escaping @Sendable (Result?, (any Error)?) -> Void, prepare: () throws -> Prepared, _ operation: @escaping @Sendable (Prepared) async throws -> (nodeId: UInt64, build: (inout State) -> Result?)) {
 		let ticket = begin()
 		let prepared: Prepared
 		do {
@@ -114,13 +113,25 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 				self.finish(ticket)
 				self.dropDueCaches()
 			}
+			let handedOut: (nodeId: UInt64, build: (inout State) -> Result?)
 			do {
-				let build = try await operation(prepared)
-				try self.state.withLockUnchecked { state in
-					try reply(self.required(build(&state)), nil)
-				}
+				handedOut = try await operation(prepared)
 			} catch {
 				reply(nil, self.fsError(error))
+				return
+			}
+			let replied = self.state.withLockUnchecked { state in
+				guard let result = handedOut.build(&state) else {
+					return false
+				}
+				reply(result, nil)
+				return true
+			}
+			if !replied {
+				reply(nil, fs_errorForPOSIXError(POSIXError.EIO.rawValue))
+				if let response = try? await self.client.request(ForgetRequest(nodeId: handedOut.nodeId, lookups: 1)) {
+					self.record(response.freeSpace)
+				}
 			}
 		}
 	}
@@ -170,7 +181,7 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 
 	/// Runs the revokes and invalidations that are due, from a task of their own, so that the handler that found them does not wait for them.
 	private func dropDueCaches() {
-		let claimed = state.withLockUnchecked { $0.validity.claimDue() }
+		let claimed = state.withLockUnchecked { $0.items.validity.claimDue() }
 		guard !claimed.isEmpty else {
 			return
 		}
@@ -193,7 +204,7 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 		if let error {
 			logger.debug("Failed to revoke node \(item.nodeId, privacy: .public): \(String(describing: error), privacy: .public)")
 		}
-		state.withLockUnchecked { $0.validity.revokeEnded(item, nodeId: item.nodeId, success: error == nil) }
+		state.withLockUnchecked { $0.items.validity.revokeEnded(item, nodeId: item.nodeId, success: error == nil) }
 	}
 
 	/// Drops the names FSKit cached in a directory whose invalidation was claimed, so that the next path walk looks them up again. FSKit keeps the item. A failed invalidation is due again and runs with the next handler or the next changes. A refusal of the root with `kIOReturnBadArgument` stops its tracking instead, since FSKit then refuses every later invalidation of it as well. Called without the state lock.
@@ -206,9 +217,9 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 		}
 		state.withLockUnchecked { state in
 			if refused {
-				state.validity.reclaimed(item.nodeId)
+				state.items.validity.reclaimed(item.nodeId)
 			} else {
-				state.validity.invalidationEnded(item, nodeId: item.nodeId, success: error == nil)
+				state.items.validity.invalidationEnded(item, nodeId: item.nodeId, success: error == nil)
 			}
 		}
 	}
@@ -219,8 +230,8 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 			do {
 				let response = try await client.request(ChangesRequest())
 				let claimed = state.withLockUnchecked { state in
-					response.attributes.forEach { state.validity.compare($0, .locked) }
-					return state.validity.claimDue()
+					response.attributes.forEach { state.items.validity.compare($0, .locked) }
+					return state.items.validity.claimDue()
 				}
 				claimed.forEach(dropCache)
 			} catch let failure as StatusError where failure.status != ENOTSUP && client.isConnected {
@@ -238,20 +249,13 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 	///
 	/// - Parameter reading: How the server read the record. A reply that does not name it may have been sampled.
 	private func fsAttributes(_ received: Attributes, _ state: inout State, _ reading: CacheValidity<BridgeItem>.Reading = .sampled) -> FSItem.Attributes {
-		state.validity.compare(received, reading)
+		state.items.validity.compare(received, reading)
 		return populated(received, &state)
 	}
 
 	/// Populates FSKit's attributes from the newest record of the item, for a reply whose record the caller has given to `CacheValidity` itself. Called under the state lock.
 	private func populated(_ received: Attributes, _ state: inout State) -> FSItem.Attributes {
 		fsItemAttributes(state.ledger.newest(received))
-	}
-
-	/// Populates FSKit's attributes for a reply that hands out an item from the newest record of the item, since a newer one may have arrived meanwhile. Gives `CacheValidity` both the received record and that newest one. Called under the state lock.
-	private func handedOut(_ item: BridgeItem, _ received: Attributes, _ state: inout State) -> FSItem.Attributes {
-		let attributes = state.ledger.newest(received)
-		state.validity.handedOut(item, received, newest: attributes)
-		return fsItemAttributes(attributes)
 	}
 
 	private func fsItemAttributes(_ attributes: Attributes) -> FSItem.Attributes {
@@ -388,12 +392,14 @@ extension BridgeVolume: FSVolume.Handler {
 			return try state.withLockUnchecked { state in
 				state.statistics.totalBytes = response.totalBytes
 				_ = newestUsableBytes(response.freeSpace, &state)
-				let item = state.items.item(for: Messages.rootNodeId)
 				// the root's baseline, since no lookup hands the root out. A failed read leaves the root untracked and does not fail the mount.
-				if let root {
-					_ = handedOut(item, root.attributes, &state)
+				let result = if let root {
+					state.items.handOut(root.attributes, ledger: &state.ledger) { item, _ in FSActivateResult(rootItem: item) }
+				} else {
+					state.items.handOut(Messages.rootNodeId) { FSActivateResult(rootItem: $0) }
 				}
-				return try required(FSActivateResult(rootItem: item))
+				// the server never forgets the root, so a refused result hands nothing back
+				return try required(result)
 			}
 		}
 		Task.detached {
@@ -443,10 +449,11 @@ extension BridgeVolume: FSVolume.Handler {
 			return try LookupRequest(parentId: nodeId(directory), name: string)
 		} _: { request in
 			let response = try await self.client.request(request)
-			return { state in
-				let item = state.items.item(for: response.attributes.nodeId)
-				return FSLookupItemResult(foundItem: item, itemName: FSFileName(string: response.name), itemAttributes: self.handedOut(item, response.attributes, &state))
-			}
+			return (response.attributes.nodeId, { state in
+				state.items.handOut(response.attributes, ledger: &state.ledger) { item, attributes in
+					FSLookupItemResult(foundItem: item, itemName: FSFileName(string: response.name), itemAttributes: self.fsItemAttributes(attributes))
+				}
+			})
 		}
 	}
 
@@ -460,11 +467,7 @@ extension BridgeVolume: FSVolume.Handler {
 				guard item.tryReclaim({}) else {
 					return nil
 				}
-				let lookups = state.items.removeIfCurrent(item, nodeId: item.nodeId)
-				if lookups != nil {
-					state.validity.reclaimed(item.nodeId)
-				}
-				return lookups
+				return state.items.removeIfCurrent(item, nodeId: item.nodeId)
 			}
 			guard let lookups else {
 				return
@@ -496,19 +499,23 @@ extension BridgeVolume: FSVolume.Handler {
 			} directory: {
 				($0.directoryAttributesBefore, $0.directoryAttributes)
 			}
-			return { state in
-				let item = state.items.item(for: response.attributes.nodeId)
-				if request.type == .file {
-					item.openedByCreate = true
+			return (response.attributes.nodeId, { state in
+				let directoryAttributes = self.populated(response.directoryAttributes, &state)
+				let freeSpace = self.fsFreeSpace(response.freeSpace, &state)
+				return state.items.handOut(response.attributes, ledger: &state.ledger) { item, attributes in
+					let result = FSCreateItemResult(
+						newItem: item,
+						newItemName: FSFileName(string: response.name),
+						newItemAttributes: self.fsItemAttributes(attributes),
+						directoryAttributes: directoryAttributes,
+						freeSpace: freeSpace
+					)
+					if result != nil, request.type == .file {
+						item.openedByCreate = true
+					}
+					return result
 				}
-				return FSCreateItemResult(
-					newItem: item,
-					newItemName: FSFileName(string: response.name),
-					newItemAttributes: self.handedOut(item, response.attributes, &state),
-					directoryAttributes: self.populated(response.directoryAttributes, &state),
-					freeSpace: self.fsFreeSpace(response.freeSpace, &state)
-				)
-			}
+			})
 		}
 	}
 
@@ -524,15 +531,19 @@ extension BridgeVolume: FSVolume.Handler {
 			} directory: {
 				($0.directoryAttributesBefore, $0.directoryAttributes)
 			}
-			return { state in
-				FSCreateSymlinkResult(
-					newItem: state.items.item(for: response.attributes.nodeId),
-					newItemName: FSFileName(string: response.name),
-					newItemAttributes: self.fsAttributes(response.attributes, &state),
-					directoryAttributes: self.populated(response.directoryAttributes, &state),
-					freeSpace: self.fsFreeSpace(response.freeSpace, &state)
-				)
-			}
+			return (response.attributes.nodeId, { state in
+				let directoryAttributes = self.populated(response.directoryAttributes, &state)
+				let freeSpace = self.fsFreeSpace(response.freeSpace, &state)
+				return state.items.handOut(response.attributes, ledger: &state.ledger) { item, attributes in
+					FSCreateSymlinkResult(
+						newItem: item,
+						newItemName: FSFileName(string: response.name),
+						newItemAttributes: self.fsItemAttributes(attributes),
+						directoryAttributes: directoryAttributes,
+						freeSpace: freeSpace
+					)
+				}
+			})
 		}
 	}
 
@@ -634,13 +645,13 @@ extension BridgeVolume: FSVolume.Handler {
 	///
 	/// - Parameter fields: The fields the request may set, as bits of `Messages`.
 	private func ownChange<Response>(of nodeId: UInt64, setting fields: UInt8, _ send: () async throws -> Response, applied: (Response) -> CacheValidity<BridgeItem>.OwnChange) async throws -> Response {
-		state.withLockUnchecked { $0.validity.ownChangeBegan(nodeId, setting: fields) }
+		state.withLockUnchecked { $0.items.validity.ownChangeBegan(nodeId, setting: fields) }
 		do {
 			let response = try await send()
-			state.withLockUnchecked { $0.validity.ownChangeEnded(nodeId, applied(response)) }
+			state.withLockUnchecked { $0.items.validity.ownChangeEnded(nodeId, applied(response)) }
 			return response
 		} catch {
-			state.withLockUnchecked { $0.validity.ownChangeEnded(nodeId, nil) }
+			state.withLockUnchecked { $0.items.validity.ownChangeEnded(nodeId, nil) }
 			throw error
 		}
 	}
@@ -733,13 +744,12 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 					}
 					try await send(item)
 				}
-				let admission = self.admit(item) {
-					item.isOpen = true
+				let admission = self.grant(item) {
 					reply(granted(), nil)
 				}
 				guard admission == .grant else {
 					// first opens of an item overlap, and one that was granted holds the same channel
-					if send != nil, !self.state.withLockUnchecked({ _ in item.isOpen }) {
+					if send != nil, !self.state.withLockUnchecked({ $0.items.isOpen(item, nodeId: item.nodeId) }) {
 						try? await self.closeChannel(of: item)
 					}
 					throw stale
@@ -750,14 +760,21 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 		}
 	}
 
-	/// Decides whether the kernel may cache the item, and runs the revoke that became the caller's.
-	///
-	/// - Parameter grant: Replies with the grant. It runs under the state lock if the kernel may cache the item.
-	private func admit(_ item: BridgeItem, grant: () -> Void = {}) -> CacheValidity<BridgeItem>.Admission {
+	/// Decides whether the kernel may cache the item, before anything is sent for an open, and runs the revoke that became the caller's. Does not note the item open.
+	private func admit(_ item: BridgeItem) -> CacheValidity<BridgeItem>.Admission {
+		let admission = state.withLockUnchecked { $0.items.admit(item, nodeId: item.nodeId) }
+		if admission == .revoke {
+			revoke(item)
+		}
+		return admission
+	}
+
+	/// Decides whether the kernel may cache the item, and runs the revoke that became the caller's. If it may, notes that FSKit holds the item open and calls `reply` with the grant under the state lock.
+	private func grant(_ item: BridgeItem, reply: () -> Void) -> CacheValidity<BridgeItem>.Admission {
 		let admission = state.withLockUnchecked { state in
-			let admission = state.validity.admit(item, nodeId: item.nodeId, heldOpen: item.isOpen)
+			let admission = state.items.grant(item, nodeId: item.nodeId)
 			if admission == .grant {
-				grant()
+				reply()
 			}
 			return admission
 		}
@@ -767,11 +784,11 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 		return admission
 	}
 
-	/// Closes the server's channel of an item. Clears `openedByCreate` and `isOpen` before the `CLOSE` is sent, so that an open from then on is forwarded and reopens the channel.
+	/// Closes the server's channel of an item. Before the `CLOSE` is sent, it clears `openedByCreate`, so that an open from then on is forwarded and reopens the channel, and notes that FSKit no longer holds the item open.
 	private func closeChannel(of item: BridgeItem) async throws {
-		state.withLockUnchecked { _ in
+		state.withLockUnchecked { state in
 			item.openedByCreate = false
-			item.isOpen = false
+			state.items.closed(item, nodeId: item.nodeId)
 		}
 		try await record(client.request(CloseRequest(nodeId: item.nodeId, keptModes: 0)).freeSpace)
 	}
@@ -786,7 +803,7 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 			// the server opened a file created through the volume for reading and writing
 			if !self.state.withLockUnchecked({ _ in item.openedByCreate }) {
 				let response = try await self.client.request(OpenRequest(nodeId: item.nodeId, modes: requested))
-				self.state.withLockUnchecked { $0.validity.compare(response.attributes, .locked) }
+				self.state.withLockUnchecked { $0.items.validity.compare(response.attributes, .locked) }
 			}
 		} granted: {
 			FSOpenItemResult(grantedCoherency: granting)
@@ -803,7 +820,7 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 				try await closeChannel(of: item)
 			} catch {
 				// after a failed close the server can refuse to open the file for writing again until the item is forgotten, which a revoke makes FSKit do
-				state.withLockUnchecked { $0.validity.stale(item.nodeId) }
+				state.withLockUnchecked { $0.items.validity.stale(item.nodeId) }
 			}
 		}
 	}

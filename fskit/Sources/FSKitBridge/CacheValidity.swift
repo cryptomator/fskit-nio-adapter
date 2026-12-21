@@ -8,7 +8,7 @@
 ///
 /// FSKit does not reclaim a directory it was told to invalidate: it looks the directory up again and keeps the item. So a directory has no claim, its opens are always granted, and every later difference makes another invalidation due. Since macOS fetches the directory anew after an invalidation, a fully judged record that differs moves the baseline to the newest record judged in full so far. A record that matches leaves the baseline as it is, so that an older differing record that arrives after it is still judged.
 ///
-/// A value without a lock of its own: the volume keeps it under its state lock.
+/// A value without a lock of its own: `HandedOutItems` holds it, which the volume keeps under its state lock.
 public struct CacheValidity<Item: AnyObject> {
 	/// A change the volume made to a file or directory, with the records of its reply.
 	public enum OwnChange {
@@ -110,7 +110,7 @@ public struct CacheValidity<Item: AnyObject> {
 	/// - Parameters:
 	///   - record: The record of the reply.
 	///   - newest: What FSKit is handed: the newest record of the item, which may have arrived after the reply's. `nil` for the reply's own.
-	public mutating func handedOut(_ item: Item, _ record: Attributes, newest: Attributes? = nil) {
+	mutating func handedOut(_ item: Item, _ record: Attributes, newest: Attributes? = nil) {
 		let newest = newest ?? record
 		if let entry = entries[record.nodeId], entry.item === item {
 			// a newer record that matches may hide one of the reply that differs
@@ -225,7 +225,7 @@ public struct CacheValidity<Item: AnyObject> {
 	/// Decides an open or upgrade of an item. A due revoke of a file becomes the caller's, and so does another revoke of a revoked file that nothing holds open. A directory is always granted, and its due invalidation stays to be claimed.
 	///
 	/// - Parameter heldOpen: Whether FSKit holds the item open, which keeps a revoked item from being reclaimed until the last close.
-	public mutating func admit(_ item: Item, nodeId: UInt64, heldOpen: Bool) -> Admission {
+	mutating func admit(_ item: Item, nodeId: UInt64, heldOpen: Bool) -> Admission {
 		guard let entry = entries[nodeId], entry.item === item, !entry.isDirectory else {
 			return .grant
 		}
