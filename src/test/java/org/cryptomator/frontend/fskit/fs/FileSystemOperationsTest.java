@@ -443,6 +443,43 @@ public class FileSystemOperationsTest {
 		}
 
 		@Test
+		@DisplayName("a file with several hard links is found under each of its names, and an exact create of one yields EEXIST")
+		public void testHardLinks() throws IOException {
+			backing("A.txt", "content");
+			Files.createLink(root.resolve("Z.txt"), root.resolve("A.txt"));
+			Files.createLink(root.resolve("Z\u00f6.txt"), root.resolve("A.txt"));
+
+			Assertions.assertEquals("A.txt", ok(new LookupRequest(ROOT, "A.txt"), LookupResponse.class).name());
+			Assertions.assertEquals("Z.txt", ok(new LookupRequest(ROOT, "Z.txt"), LookupResponse.class).name());
+			Assertions.assertEquals("Z\u00f6.txt", ok(new LookupRequest(ROOT, "Z\u00f6.txt"), LookupResponse.class).name());
+			assertStatus(Errno.EEXIST, new CreateRequest(ROOT, "A.txt", NodeType.FILE, 0644));
+		}
+
+		@Test
+		@DisplayName("hard links whose names Java's case mappings take for one name are found under their own stored names")
+		public void testHardLinksWhoseNamesJavaFoldsAlike() throws IOException {
+			String dotted = "Ie\u0301.txt";
+			String dotless = "\u0131e\u0301.txt";
+			backing(dotted, "content");
+			Files.createLink(root.resolve(dotless), root.resolve(dotted));
+			Assumptions.assumeTrue(Files.exists(root.resolve("I\u00e9.txt")), "store tells Unicode normalization forms apart");
+
+			Assertions.assertEquals(dotted, ok(new LookupRequest(ROOT, "I\u00e9.txt"), LookupResponse.class).name());
+			Assertions.assertEquals(dotless, ok(new LookupRequest(ROOT, "\u0131\u00e9.txt"), LookupResponse.class).name());
+		}
+
+		@Test
+		@DisplayName("a file with several hard links stored decomposed is found under the composed spelling of a link's name, with that link's stored name")
+		public void testHardLinksStoredDecomposed() throws IOException {
+			String stored = "Ae\u0301.txt";
+			backing(stored, "content");
+			Files.createLink(root.resolve("Ze\u0301.txt"), root.resolve(stored));
+			Assumptions.assumeTrue(Files.exists(root.resolve("A\u00e9.txt")), "store tells Unicode normalization forms apart");
+
+			Assertions.assertEquals(stored, ok(new LookupRequest(ROOT, "A\u00e9.txt"), LookupResponse.class).name());
+		}
+
+		@Test
 		@DisplayName("an entry created through a decomposed name is stored composed and found under both spellings as one node")
 		public void testCreateDecomposedName() throws IOException {
 			CreateResponse created = ok(new CreateRequest(ROOT, DECOMPOSED, NodeType.FILE, 0644), CreateResponse.class);
@@ -644,6 +681,91 @@ public class FileSystemOperationsTest {
 		}
 
 		@Test
+		@DisplayName("creating a file under a case variant yields EPERM and leaves the existing entry unchanged")
+		public void testCreateFileUnderCaseVariant() throws IOException {
+			assertStatus(Errno.EPERM, new CreateRequest(ROOT, "file.txt", NodeType.FILE, 0644));
+
+			Assertions.assertEquals(List.of("File.txt"), backingNames());
+			Assertions.assertEquals("original", Files.readString(root.resolve("File.txt")));
+		}
+
+		@Test
+		@DisplayName("a name the store folds fully onto an existing one, as STRASSE onto Stra\u00dfe, is a case variant: absent to a lookup, refused to a file create and to a rename onto it")
+		public void testFullCaseFoldingVariant() throws IOException {
+			backing("Stra\u00dfe.txt", "folded");
+			Assumptions.assumeTrue(Files.exists(root.resolve("STRASSE.txt")), "store does not fold \u00df onto SS");
+			backing("other.txt", "other");
+			long other = lookup(ROOT, "other.txt").nodeId();
+
+			assertStatus(Errno.ENOENT, new LookupRequest(ROOT, "STRASSE.txt"));
+			assertStatus(Errno.EPERM, new CreateRequest(ROOT, "STRASSE.txt", NodeType.FILE, 0644));
+			assertStatus(Errno.EEXIST, new RenameRequest(other, ROOT, "other.txt", ROOT, "STRASSE.txt"));
+
+			Assertions.assertEquals(List.of("File.txt", "Stra\u00dfe.txt", "other.txt"), backingNames());
+			Assertions.assertEquals("folded", Files.readString(root.resolve("Stra\u00dfe.txt")));
+		}
+
+		@Test
+		@DisplayName("a name the store folds onto an existing one where Java's case mappings do not, as gross onto GRO\u1e9e, is a case variant: absent to a lookup, refused to a file create and to a rename onto it")
+		public void testCaseVariantBeyondJavaCaseMappings() throws IOException {
+			backing("GRO\u1e9e.txt", "folded");
+			Assumptions.assumeTrue(Files.exists(root.resolve("gross.txt")), "store does not fold \u1e9e onto ss");
+			backing("other.txt", "other");
+			long other = lookup(ROOT, "other.txt").nodeId();
+
+			assertStatus(Errno.ENOENT, new LookupRequest(ROOT, "gross.txt"));
+			assertStatus(Errno.EPERM, new CreateRequest(ROOT, "gross.txt", NodeType.FILE, 0644));
+			assertStatus(Errno.EEXIST, new RenameRequest(other, ROOT, "other.txt", ROOT, "gross.txt"));
+
+			Assertions.assertEquals(List.of("File.txt", "GRO\u1e9e.txt", "other.txt"), backingNames());
+			Assertions.assertEquals("folded", Files.readString(root.resolve("GRO\u1e9e.txt")));
+		}
+
+		@Test
+		@DisplayName("a name the store folds onto one entry is that entry's variant also beside another entry Java's case mappings pair with the name: a rename of that other entry onto it yields EEXIST, and the entry itself can be renamed to it")
+		public void testFoldedEntryBesideJavaVariant() throws IOException {
+			backing("GRO\u1e9e-I.txt", "folded");
+			backing("gross-\u0131.txt", "dotless");
+			Assumptions.assumeTrue(Files.exists(root.resolve("gross-i.txt")) && backingNames().contains("gross-\u0131.txt"), "store does not fold \u1e9e onto ss, or folds \u0131 onto i");
+			long dotless = lookup(ROOT, "gross-\u0131.txt").nodeId();
+			long folded = lookup(ROOT, "GRO\u1e9e-I.txt").nodeId();
+
+			assertStatus(Errno.ENOENT, new LookupRequest(ROOT, "gross-i.txt"));
+			assertStatus(Errno.EPERM, new CreateRequest(ROOT, "gross-i.txt", NodeType.FILE, 0644));
+			assertStatus(Errno.EEXIST, new RenameRequest(dotless, ROOT, "gross-\u0131.txt", ROOT, "gross-i.txt"));
+			Assertions.assertEquals("folded", Files.readString(root.resolve("GRO\u1e9e-I.txt")));
+			Assertions.assertEquals("gross-i.txt", ok(new RenameRequest(folded, ROOT, "GRO\u1e9e-I.txt", ROOT, "gross-i.txt"), RenameResponse.class).name());
+
+			Assertions.assertEquals("folded", Files.readString(root.resolve("gross-i.txt")));
+			Assertions.assertEquals("dotless", Files.readString(root.resolve("gross-\u0131.txt")));
+		}
+
+		@Test
+		@DisplayName("renaming an entry to a case variant of itself changes its case also beside an entry Java's case mappings take for a variant of the same name")
+		public void testRenameToOwnCaseVariantBesideDotlessI() throws IOException {
+			backing("I.txt", "dotted");
+			backing("\u0131.txt", "dotless");
+			Assumptions.assumeTrue(backingNames().contains("\u0131.txt") && backingNames().contains("I.txt"), "store folds \u0131 onto I");
+			long file = lookup(ROOT, "I.txt").nodeId();
+
+			RenameResponse response = ok(new RenameRequest(file, ROOT, "I.txt", ROOT, "i.txt"), RenameResponse.class);
+
+			Assertions.assertEquals("i.txt", response.name());
+			Assertions.assertEquals("dotted", Files.readString(root.resolve("i.txt")));
+			Assertions.assertEquals("dotless", Files.readString(root.resolve("\u0131.txt")));
+		}
+
+		@Test
+		@DisplayName("creating a directory or a symbolic link under a case variant yields EEXIST")
+		public void testCreateDirectoryOrLinkUnderCaseVariant() throws IOException {
+			assertStatus(Errno.EEXIST, new CreateRequest(ROOT, "file.txt", NodeType.DIRECTORY, 0755));
+			assertStatus(Errno.EEXIST, new SymlinkRequest(ROOT, "file.txt", "target"));
+
+			Assertions.assertEquals(List.of("File.txt"), backingNames());
+			Assertions.assertEquals("original", Files.readString(root.resolve("File.txt")));
+		}
+
+		@Test
 		@DisplayName("in a directory that may be searched but not read, lookup of a case variant yields ENOENT, and of the stored name finds the entry under it")
 		public void testLookupCaseVariantInSearchOnlyDirectory() throws IOException {
 			long directory = searchOnlyDirectory();
@@ -687,6 +809,75 @@ public class FileSystemOperationsTest {
 
 			Assertions.assertEquals("original", Files.readString(searchOnly.resolve("Entry.txt")));
 			Assertions.assertEquals(List.of("File.txt", "dir", "other.txt"), backingNames());
+		}
+
+		@Test
+		@DisplayName("in a directory that may be searched but not read, creating a file under a case variant yields EPERM and leaves the existing entry unchanged")
+		public void testCreateFileUnderCaseVariantInSearchOnlyDirectory() throws IOException {
+			long directory = searchOnlyDirectory();
+
+			assertStatus(Errno.EPERM, new CreateRequest(directory, "entry.txt", NodeType.FILE, 0644));
+
+			Assertions.assertEquals("original", Files.readString(searchOnly.resolve("Entry.txt")));
+			makeReadable();
+			Assertions.assertEquals(List.of("Entry.txt"), backingNames(searchOnly));
+		}
+
+		@Test
+		@DisplayName("in a directory that may be searched but not read, a name the store folds fully onto an existing one is a case variant")
+		public void testFullCaseFoldingVariantInSearchOnlyDirectory() throws IOException {
+			long directory = searchOnlyDirectory();
+			Files.setPosixFilePermissions(searchOnly, PosixFilePermissions.fromString("rwx------"));
+			Files.writeString(searchOnly.resolve("Stra\u00dfe.txt"), "folded");
+			Files.setPosixFilePermissions(searchOnly, PosixFilePermissions.fromString("-wx--x--x"));
+			Assumptions.assumeTrue(Files.exists(searchOnly.resolve("STRASSE.txt")), "store does not fold \u00df onto SS");
+
+			assertStatus(Errno.ENOENT, new LookupRequest(directory, "STRASSE.txt"));
+			assertStatus(Errno.EPERM, new CreateRequest(directory, "STRASSE.txt", NodeType.FILE, 0644));
+
+			Assertions.assertEquals("folded", Files.readString(searchOnly.resolve("Stra\u00dfe.txt")));
+		}
+
+		@ParameterizedTest(name = "directly inside: {0}")
+		@DisplayName("in or below a directory that may be searched but not read, a name the store folds onto an existing one where Java's case mappings do not is a case variant")
+		@ValueSource(booleans = {true, false})
+		public void testCaseVariantBeyondJavaCaseMappingsBelowSearchOnlyDirectory(boolean directlyInside) throws IOException {
+			long directory = searchOnlyDirectory();
+			Files.setPosixFilePermissions(searchOnly, PosixFilePermissions.fromString("rwx------"));
+			Path folder = directlyInside ? searchOnly : Files.createDirectory(searchOnly.resolve("sub"));
+			Files.writeString(folder.resolve("GRO\u1e9e.txt"), "folded");
+			Files.setPosixFilePermissions(searchOnly, PosixFilePermissions.fromString("-wx--x--x"));
+			Assumptions.assumeTrue(Files.exists(folder.resolve("gross.txt")), "store does not fold \u1e9e onto ss");
+			long parent = directlyInside ? directory : lookup(directory, "sub").nodeId();
+			backing("other.txt", "other");
+			long other = lookup(ROOT, "other.txt").nodeId();
+
+			assertStatus(Errno.ENOENT, new LookupRequest(parent, "gross.txt"));
+			assertStatus(Errno.EPERM, new CreateRequest(parent, "gross.txt", NodeType.FILE, 0644));
+			assertStatus(Errno.EEXIST, new RenameRequest(other, ROOT, "other.txt", parent, "gross.txt"));
+
+			Assertions.assertEquals("folded", Files.readString(folder.resolve("GRO\u1e9e.txt")));
+		}
+
+		@Test
+		@DisplayName("below a directory that may be searched but not read, a name the store folds onto an existing one where Java's case mappings do not is a case variant also when getattrlist cannot name the entry")
+		public void testUnknownStoredNameBelowSearchOnlyDirectory() throws IOException {
+			long directory = searchOnlyDirectory();
+			Files.setPosixFilePermissions(searchOnly, PosixFilePermissions.fromString("rwx------"));
+			Path folder = Files.createDirectory(searchOnly.resolve("sub"));
+			Files.writeString(folder.resolve("GRO\u1e9e.txt"), "folded");
+			Files.setPosixFilePermissions(searchOnly, PosixFilePermissions.fromString("-wx--x--x"));
+			Assumptions.assumeTrue(Files.exists(folder.resolve("gross.txt")), "store does not fold \u1e9e onto ss");
+			long parent = lookup(directory, "sub").nodeId();
+			backing("other.txt", "other");
+			long other = lookup(ROOT, "other.txt").nodeId();
+			ops.storedNameReader = _ -> null;
+
+			assertStatus(Errno.ENOENT, new LookupRequest(parent, "gross.txt"));
+			assertStatus(Errno.EPERM, new CreateRequest(parent, "gross.txt", NodeType.FILE, 0644));
+			assertStatus(Errno.EEXIST, new RenameRequest(other, ROOT, "other.txt", parent, "gross.txt"));
+
+			Assertions.assertEquals("folded", Files.readString(folder.resolve("GRO\u1e9e.txt")));
 		}
 
 		@Test
@@ -921,6 +1112,21 @@ public class FileSystemOperationsTest {
 
 			assertStatus(Errno.EEXIST, new CreateRequest(ROOT, "file.txt", NodeType.FILE, 0644));
 
+			Assertions.assertEquals("content", Files.readString(root.resolve("file.txt")));
+		}
+
+		@Test
+		@DisplayName("creating an existing entry yields EEXIST also when its stored name cannot be read")
+		public void testCreateExistingWithUnreadableStoredName() throws IOException {
+			backing("file.txt", "content");
+			IOException failure = new IOException("backend gone");
+			ops.beforeResolvingRealPath = _ -> {
+				throw failure;
+			};
+
+			assertStatus(Errno.EEXIST, new CreateRequest(ROOT, "file.txt", NodeType.FILE, 0644));
+
+			Assertions.assertEquals(List.of(), ops.unexpectedFailures);
 			Assertions.assertEquals("content", Files.readString(root.resolve("file.txt")));
 		}
 

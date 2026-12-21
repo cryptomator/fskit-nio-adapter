@@ -6,7 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased](https://github.com/cryptomator/fskit-nio-adapter/compare/0.6.0...HEAD)
+### Changed
+* On a plain directory on a case-insensitive file system, creating a file exclusively under a name that differs only in case from an existing entry fails with "Operation not permitted", where it failed with "File exists"
+
 ### Fixed
+* On a plain directory on a case-insensitive file system, saving a file under a name that differs only in case from an existing entry no longer hangs. It fails with "Operation not permitted"
+* On a plain directory, a file with several hard links opens under each of its names, instead of failing with "No such file or directory" under some of them
 * A file that is opened right after a sync client replaced it no longer stays unopenable with "Stale NFS file handle" until the volume is unmounted
 * Entries that another process, such as a sync client, creates or removes directly in the vault's root show through the mount, as they do in a folder, on the macOS releases that allow it. See `KNOWN_LIMITATIONS.md` ([#3](https://github.com/cryptomator/fskit-nio-adapter/pull/3))
 * The first open of a file that iCloud Drive had evicted and downloaded again no longer fails with "Stale NFS file handle", and writing to such a file is no longer refused ([cryptomator/cryptomator#4455](https://github.com/cryptomator/cryptomator/issues/4455), [#2](https://github.com/cryptomator/fskit-nio-adapter/pull/2))

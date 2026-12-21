@@ -85,6 +85,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -393,7 +394,24 @@ public class FileSystemOperations implements Closeable {
 		switch (request.type()) {
 			// whoever creates a file may write to it whatever its mode, which takes a channel opened while creating it.
 			// NOFOLLOW_LINKS: cryptofs would otherwise create the target of a link that has the name, although the file has to be new
-			case FILE -> channel = openChannel(target, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS), initialPermissions);
+			case FILE -> {
+				try {
+					channel = openChannel(target, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS), initialPermissions);
+				} catch (FileAlreadyExistsException e) {
+					Child existing;
+					try {
+						existing = findChild(directory, request.name());
+					} catch (IOException | RuntimeException suppressed) {
+						e.addSuppressed(suppressed);
+						throw e;
+					}
+					if (existing != null && !existing.sameName()) {
+						// a case variant on a case-insensitive store, which a lookup reports as absent. On EEXIST the kernel would look the name up and create it again without end, since an open with O_CREAT but without O_EXCL retries.
+						throw new StatusException(Errno.EPERM);
+					}
+					throw e;
+				}
+			}
 			case DIRECTORY -> Files.createDirectory(target, initialPermissions);
 			case SYMLINK -> throw new StatusException(Errno.ENOTSUP);
 		}
@@ -1006,7 +1024,7 @@ public class FileSystemOperations implements Closeable {
 
 	/**
 	 * @param path     The entry's path as the backing file system stores it
-	 * @param sameName Whether the stored name is the requested one, disregarding Unicode normalization. If not, they differ in case and the store is case-insensitive.
+	 * @param sameName Whether the stored name is the requested one, disregarding Unicode normalization. If not, the requested name reaches the entry only as a variant the store folds onto it, or the stored name could not be told.
 	 */
 	private record Child(Path path, boolean sameName) {
 	}
@@ -1014,13 +1032,25 @@ public class FileSystemOperations implements Closeable {
 	private @Nullable Child findChild(Node directory, String name) throws IOException {
 		checkName(name);
 		String composed = compose(name);
-		for (String spelling : composed.equals(name) ? List.of(name) : List.of(name, composed)) {
+		List<String> spellings = composed.equals(name) ? List.of(name) : List.of(name, composed);
+		for (String spelling : spellings) {
 			try {
 				Path stored = storedPath(directory.path.resolve(spelling));
 				return new Child(stored, compose(stored.getFileName().toString()).equals(composed));
 			} catch (NoSuchFileException e) {
 				// try the next spelling
 			}
+		}
+		for (String spelling : spellings) {
+			Path path = directory.path.resolve(spelling);
+			try {
+				readFileAttributes(path);
+			} catch (NoSuchFileException e) {
+				continue;
+			}
+			// an entry the name reaches only as a variant, whose stored name could not be told. Taken for no entry, it would be replaced by a rename onto the name.
+			// A file create under the name would also answer EEXIST to a lookup that answered ENOENT, which the kernel retries without end.
+			return new Child(path, false);
 		}
 		return null;
 	}
@@ -1043,17 +1073,54 @@ public class FileSystemOperations implements Closeable {
 	}
 
 	/**
-	 * Returns the path with its last name in the case and Unicode form the backing file system stores, which toRealPath with NOFOLLOW_LINKS reports.
+	 * @return Whether the stored name is the requested one or a variant of it in case or Unicode normalization, as far as Java's case mappings tell
+	 */
+	private static boolean isSpellingOf(String stored, String name) {
+		String composedStored = compose(stored);
+		String composedName = compose(name);
+		// the full mappings also pair names such as Straße and STRASSE, as APFS does
+		return composedStored.equalsIgnoreCase(composedName) || compose(composedStored.toUpperCase(Locale.ROOT)).equals(compose(composedName.toUpperCase(Locale.ROOT)));
+	}
+
+	/**
+	 * Returns the path with its last name in the case and Unicode form the backing file system stores. For a variant of a name of a file with several hard links, that can be the name of another link.
 	 *
 	 * @throws NoSuchFileException If there is no such entry. A store that does not check, as cryptofs, returns the path in its normal form instead.
 	 */
 	private Path storedPath(Path path) throws IOException {
+		Path resolved;
 		try {
-			return path.resolveSibling(toRealPath(path).getFileName());
+			resolved = path.resolveSibling(toRealPath(path).getFileName());
 		} catch (AccessDeniedException e) {
-			// on macOS toRealPath reads every ancestor directory, which fails below one that may be searched but not read, as .Trashes is
+			// on macOS toRealPath reads every ancestor directory, which fails in and below one that may be searched but not read, as .Trashes is
 			return storedPathAccordingToParent(path);
 		}
+		if (compose(resolved.getFileName().toString()).equals(compose(path.getFileName().toString()))) {
+			return resolved;
+		}
+		// on macOS toRealPath can report another hard link of the file: JDK 25 for every link, JDK 27 when the requested spelling differs from the stored one. An entry stored under the requested name is taken over it.
+		// Otherwise toRealPath's name is kept. For a variant the store folds, also where Java's case mappings keep the names apart, it names the file the variant reaches, which can be another of its links than the one the variant folds onto.
+		Path sameName = entryStoredUnder(path);
+		return sameName != null ? sameName : resolved;
+	}
+
+	/**
+	 * @return The entry stored under the requested name in some Unicode normalization form, or {@code null} if there is none or the directory may not be read
+	 */
+	private @Nullable Path entryStoredUnder(Path path) throws IOException {
+		String composed = compose(path.getFileName().toString());
+		try (DirectoryStream<Path> siblings = Files.newDirectoryStream(path.getParent())) {
+			for (Path sibling : siblings) {
+				if (compose(sibling.getFileName().toString()).equals(composed)) {
+					return path.resolveSibling(sibling.getFileName());
+				}
+			}
+		} catch (AccessDeniedException e) {
+			return null;
+		} catch (DirectoryIteratorException e) {
+			throw e.getCause();
+		}
+		return null;
 	}
 
 	private Path storedPathAccordingToParent(Path path) throws IOException {
@@ -1064,14 +1131,15 @@ public class FileSystemOperations implements Closeable {
 				String siblingName = sibling.getFileName().toString();
 				if (siblingName.equals(name)) {
 					return path;
-				} else if (compose(siblingName).equalsIgnoreCase(compose(name))) {
+				} else if (isSpellingOf(siblingName, name)) {
 					differentSpelling = sibling;
 				}
 			}
 		} catch (AccessDeniedException e) {
-			// in a directory that cannot be read, getattrlist on the entry tells its stored spelling. Only a variant of the requested name is taken, since a mount point answers its volume's name. Otherwise only whether the entry exists can be told, and the requested spelling is assumed.
+			// in a directory that cannot be read, getattrlist on the entry tells its stored spelling. It is taken for a variant of the requested name or for another name of the same file.
+			// Otherwise only whether the entry exists can be told, and the requested spelling is assumed.
 			String stored = readStoredName(path);
-			if (stored != null && compose(stored).equalsIgnoreCase(compose(name))) {
+			if (stored != null && (isSpellingOf(stored, name) || namesSameFile(path, stored))) {
 				return path.resolveSibling(stored);
 			}
 			readFileAttributes(path);
@@ -1079,10 +1147,26 @@ public class FileSystemOperations implements Closeable {
 		} catch (DirectoryIteratorException e) {
 			throw e.getCause();
 		}
-		if (differentSpelling == null) {
-			throw new NoSuchFileException(path.toString());
+		// getattrlist names the entry the backing file system resolves the name to. A sibling Java's case mappings pair with the name can be another entry, as gross-ı.txt is for gross-i.txt beside GROẞ-I.txt.
+		String stored = readStoredName(path);
+		if (stored != null && namesSameFile(path, stored)) {
+			return path.resolveSibling(stored);
+		} else if (differentSpelling != null) {
+			return path.resolveSibling(differentSpelling.getFileName());
 		}
-		return path.resolveSibling(differentSpelling.getFileName());
+		throw new NoSuchFileException(path.toString());
+	}
+
+	/**
+	 * @return Whether the entry stored under the given name in the path's directory is the file the path resolves to
+	 */
+	private boolean namesSameFile(Path path, String stored) {
+		try {
+			Object key = readFileAttributes(path).fileKey();
+			return key != null && key.equals(readFileAttributes(path.resolveSibling(stored)).fileKey());
+		} catch (IOException e) {
+			return false;
+		}
 	}
 
 	private Path storedPathOrElse(Path path) {
