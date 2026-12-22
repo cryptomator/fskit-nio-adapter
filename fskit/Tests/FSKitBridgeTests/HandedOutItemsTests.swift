@@ -10,9 +10,9 @@ struct HandedOutItemsTests {
 		Attributes(type: .file, mode: 0o644, size: size, nodeId: file, parentId: Messages.rootNodeId, modified: Timestamp(seconds: 100, nanos: 0), accessed: Timestamp(seconds: 100, nanos: 0), created: Timestamp(seconds: 1, nanos: 0), generation: generation)
 	}
 
-	/// Hands out the file with a record of 3 bytes at generation 10, accepting the result.
-	private static func handOut(_ items: inout HandedOutItems<Item>, _ ledger: inout AttributeLedger) throws -> Item {
-		try #require(items.handOut(record(generation: 10), ledger: &ledger) { item, _ in item })
+	/// Hands out the file, accepting the result.
+	private static func handOut(_ items: inout HandedOutItems<Item>, _ ledger: inout AttributeLedger, _ record: Attributes = record(generation: 10)) throws -> Item {
+		try #require(items.handOut(record, ledger: &ledger) { item, _ in item })
 	}
 
 	/// Revokes the file after a change outside: claims its revoke, which succeeds.
@@ -62,7 +62,7 @@ struct HandedOutItemsTests {
 
 		#expect(result == nil)
 		#expect(items.validity.claimDue().isEmpty)
-		#expect(try items.removeIfCurrent(#require(refused), nodeId: Self.file) == nil)
+		#expect(try items.reclaim(#require(refused), nodeId: Self.file, letGo: true) == nil)
 	}
 
 	@Test func aRefusedResultOfAnItemTrackedAlreadyLeavesItsLookupsAndItsBaseline() throws {
@@ -77,7 +77,7 @@ struct HandedOutItemsTests {
 		#expect(items.validity.claimDue().isEmpty)
 		items.validity.compare(Self.record(size: 11, generation: 12), .locked)
 		#expect(items.validity.claimDue().first?.item === item)
-		#expect(items.removeIfCurrent(item, nodeId: Self.file) == 1)
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: true) == 1)
 	}
 
 	@Test func aReclaimedItemIsNeitherTrackedNorHeldOpen() throws {
@@ -86,7 +86,7 @@ struct HandedOutItemsTests {
 		let item = try Self.handOut(&items, &ledger)
 		#expect(items.grant(item, nodeId: Self.file) == .grant)
 
-		#expect(items.removeIfCurrent(item, nodeId: Self.file) == 1)
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: true) == 1)
 		items.validity.compare(Self.record(size: 11, generation: 11), .locked)
 
 		#expect(items.validity.claimDue().isEmpty)
@@ -109,6 +109,74 @@ struct HandedOutItemsTests {
 		#expect(items.grant(item, nodeId: Self.file) == .revoke)
 		// while that revoke runs
 		#expect(items.admit(item, nodeId: Self.file) == .refuse)
+	}
+
+	@Test(arguments: [true, false, nil])
+	func aRevokedItemThatFSKitRefusesToReclaimIsReplacedAtTheNextLookup(revokeSucceeded: Bool?) throws {
+		var items = HandedOutItems(make: { _ in Item() })
+		var ledger = AttributeLedger()
+		let item = try Self.handOut(&items, &ledger)
+		#expect(try Self.handOut(&items, &ledger) === item)
+		items.validity.compare(Self.record(size: 11, generation: 11), .locked)
+		#expect(items.validity.claimDue().first?.item === item)
+
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: false) == nil)
+		// `nil` for a revoke that is still running when the lookup replies
+		if let revokeSucceeded {
+			items.validity.revokeEnded(item, nodeId: Self.file, success: revokeSucceeded)
+		}
+		let replacement = try Self.handOut(&items, &ledger, Self.record(size: 11, generation: 12))
+
+		#expect(replacement !== item)
+		#expect(try Self.handOut(&items, &ledger, Self.record(size: 11, generation: 13)) === replacement)
+		#expect(items.grant(replacement, nodeId: Self.file) == .grant)
+		#expect(items.reclaim(replacement, nodeId: Self.file, letGo: true) == 4)
+	}
+
+	@Test func aReplacedItemLeavesTheNewOneAsItIs() throws {
+		var items = HandedOutItems(make: { _ in Item() })
+		var ledger = AttributeLedger()
+		let item = try Self.handOut(&items, &ledger)
+		Self.revoke(&items, item)
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: false) == nil)
+		let replacement = try Self.handOut(&items, &ledger, Self.record(size: 11, generation: 12))
+		items.validity.compare(Self.record(size: 20, generation: 13), .locked)
+		#expect(items.validity.claimDue().first?.item === replacement)
+
+		// FSKit may still open the replaced item for a path walk that found it before the new one was handed out
+		#expect(items.grant(item, nodeId: Self.file) == .revoke)
+		items.validity.revokeEnded(item, nodeId: Self.file, success: true)
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: false) == nil)
+		#expect(try Self.handOut(&items, &ledger, Self.record(size: 20, generation: 14)) === replacement)
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: true) == nil)
+
+		// the claim of the new one's revoke is untouched
+		#expect(items.admit(replacement, nodeId: Self.file) == .refuse)
+		#expect(items.reclaim(replacement, nodeId: Self.file, letGo: true) == 3)
+	}
+
+	@Test func anItemThatIsNotRevokedStaysWhenFSKitRefusesToReclaimIt() throws {
+		var items = HandedOutItems(make: { _ in Item() })
+		var ledger = AttributeLedger()
+		let item = try Self.handOut(&items, &ledger)
+		#expect(items.grant(item, nodeId: Self.file) == .grant)
+
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: false) == nil)
+
+		#expect(items.isOpen(item, nodeId: Self.file))
+		#expect(try Self.handOut(&items, &ledger) === item)
+	}
+
+	@Test func aRevokedItemThatFSKitReclaimsAfterItRefusedToIsRemoved() throws {
+		var items = HandedOutItems(make: { _ in Item() })
+		var ledger = AttributeLedger()
+		let item = try Self.handOut(&items, &ledger)
+		Self.revoke(&items, item)
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: false) == nil)
+
+		// no lookup follows, so the next open revokes the item again, and FSKit then lets it go
+		#expect(items.admit(item, nodeId: Self.file) == .revoke)
+		#expect(items.reclaim(item, nodeId: Self.file, letGo: true) == 1)
 	}
 
 	@Test(arguments: [false, true], [false, true])

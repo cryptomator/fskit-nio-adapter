@@ -4,7 +4,7 @@
 ///
 /// The server stamps every record with a generation, and a higher one means a later state. A record it read under the node's data lock, which each of the volume's own changes holds while it applies and samples, shows exactly the changes with a generation up to its own. For a directory, such a record also excludes the creates, links, removals and renames in it. A record it sampled without that lock may show a change in progress, partly applied, so one that arrives while the volume's own changes are in flight is judged only if it is newer than all of them. `PROTOCOL.md` lists which responses are read under the data lock.
 ///
-/// A due revoke is claimed for the item it concerns, at most once at a time, and a successful one leaves the item revoked until it is reclaimed. An item keeps its entry for as long as FSKit keeps it: a lookup that hands it out again leaves its claim and its own changes as they are, since FSKit may hand it out with the pages it cached. FSKit also keeps an item whose revoke came right after a lookup handed it out, so an open of a revoked item that nothing holds open revokes it again.
+/// A due revoke is claimed for the item it concerns, at most once at a time, and a successful one leaves the item revoked. An item keeps its entry until it is reclaimed or a new item of its node is handed out: a lookup that hands it out again leaves its claim and its own changes as they are, since FSKit may hand it out with the pages it cached. FSKit can refuse to reclaim a revoked item when a lookup of it overlaps the revoke, so an open of a revoked item that nothing holds open revokes it again.
 ///
 /// FSKit does not reclaim a directory it was told to invalidate: it looks the directory up again and keeps the item. So a directory has no claim, its opens are always granted, and every later difference makes another invalidation due. Since macOS fetches the directory anew after an invalidation, a fully judged record that differs moves the baseline to the newest record judged in full so far. A record that matches leaves the baseline as it is, so that an older differing record that arrives after it is still judged.
 ///
@@ -236,7 +236,7 @@ public struct CacheValidity<Item: AnyObject> {
 		return entry.claim == .none ? .grant : .refuse
 	}
 
-	/// Notes the end of a revoke this item's claim started. A successful one leaves the item revoked, a failed one makes the revoke due again. The end of a revoke of an item that was reclaimed meanwhile changes nothing.
+	/// Notes the end of a revoke this item's claim started. A successful one leaves the item revoked, a failed one makes the revoke due again. The end of a revoke of an item that was reclaimed or replaced meanwhile changes nothing.
 	public mutating func revokeEnded(_ item: Item, nodeId: UInt64, success: Bool) {
 		guard let entry = entries[nodeId], entry.item === item, entry.claim == .revoking else {
 			return
@@ -245,6 +245,14 @@ public struct CacheValidity<Item: AnyObject> {
 		if !success {
 			due.insert(nodeId)
 		}
+	}
+
+	/// Whether a revoke of the item runs or has succeeded.
+	func hasClaimedRevoke(_ item: Item, nodeId: UInt64) -> Bool {
+		guard let entry = entries[nodeId], entry.item === item else {
+			return false
+		}
+		return entry.claim != .none
 	}
 
 	/// Notes the end of an invalidation of a directory. A failed one is due again, and a successful one changes nothing.

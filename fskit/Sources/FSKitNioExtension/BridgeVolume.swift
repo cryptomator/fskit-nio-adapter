@@ -5,13 +5,13 @@ import os
 
 /// Forwards the operations it supports to the server of the mount.
 ///
-/// Handlers run concurrently, each awaiting its own requests. One lock guards the volume's state: the items handed to FSKit with their lookups and which of them FSKit holds open, the newest attributes and free space seen, what FSKit's cache of each file and directory holds, and the volume's statistics. No request is sent and no cache state is set while it is held.
+/// Handlers run concurrently, each awaiting its own requests. One lock guards the volume's state: the items handed to FSKit with the lookups of their nodes and which of them FSKit holds open, the newest attributes and free space seen, what FSKit's cache of each file and directory holds, and the volume's statistics. No request is sent and no cache state is set while it is held.
 ///
 /// - Attributes and free space are populated under it, from the newest record by the server's generation, so that FSKit never takes an older record for the newest.
 /// - The handlers that hand out an item reply under it, and a reclaim tries the item under it, so that a reclaim never comes between handing out an item and FSKit counting it.
 /// - Every handler that sends a request holds a ticket of the attribute ledger from its start until it has populated, which keeps the records it may still populate.
-/// - Every record of a file or directory goes to its `CacheValidity` under it. A file that changed outside the volume is revoked: FSKit drops what it cached and looks the item up again once nothing holds it open. FSKit keeps an item whose revoke came right after a lookup handed it out, and the next open revokes it again. A directory that changed outside is invalidated: FSKit drops the names it cached in it and keeps the item. Releases before macOS 27.2.1 accept the call for a directory other than the root and drop nothing; their answer for the root was not checked. The root stops being tracked for the rest of the mount once FSKit refuses its invalidation with `kIOReturnBadArgument`, as macOS 27.2.1 does every time.
-/// - A revoke or an invalidation is claimed under the lock and runs outside it: from a task of its own that the handler which found it does not wait for, or in the task that watches for changes. A revoke may also run within the open or upgrade that found it. An open or upgrade replies with its grant under the lock, in the section that finds no revoke of the item due, running or done, so that no revoke starts between that check and the grant.
+/// - Every record of a file or directory goes to its `CacheValidity` under it. A file that changed outside the volume is revoked: FSKit drops what it cached, and once nothing holds the item open, asks to reclaim it and looks its name up again. `HandedOutItems` says what follows if FSKit then refuses the reclaim. A directory that changed outside is invalidated: FSKit drops the names it cached in it and keeps the item. Releases before macOS 27.2.1 accept the call for a directory other than the root and drop nothing; their answer for the root was not checked. The root stops being tracked for the rest of the mount once FSKit refuses its invalidation with `kIOReturnBadArgument`, as macOS 27.2.1 does every time.
+/// - A revoke or an invalidation is claimed under the lock and runs outside it: from a task of its own that the handler which found it does not wait for, or in the task that watches for changes. A revoke may also run within the open or upgrade that found it, and does so unclaimed for an item that a new one has replaced. An open or upgrade replies with its grant under the lock, in the section that finds no revoke of the item due, running or done, so that no revoke starts between that check and the grant.
 final class BridgeVolume: FSVolume, @unchecked Sendable {
 	private struct Statistics {
 		var totalBytes: UInt64 = 0
@@ -198,7 +198,7 @@ final class BridgeVolume: FSVolume, @unchecked Sendable {
 		}
 	}
 
-	/// Drops what FSKit cached of a file whose revoke was claimed. FSKit reclaims the item once nothing holds it open, and looks its name up again. It keeps the item instead when a lookup handed it out right before the revoke. Called without the state lock.
+	/// Drops what FSKit cached of a file whose revoke was claimed, or whose item a new one has replaced. Once nothing holds the item open, FSKit asks to reclaim it and looks its name up again. Called without the state lock.
 	private func revoke(_ item: BridgeItem) {
 		let error = setCacheState(for: item, cacheMode: .none, coherencyType: .noCache, action: .revoke)
 		if let error {
@@ -463,11 +463,8 @@ extension BridgeVolume: FSVolume.Handler {
 				return
 			}
 			let lookups = state.withLockUnchecked { state -> UInt64? in
-				// FSKit runs the block only if no lookup has returned the item since it asked for the reclaim, and none can while the lock is held
-				guard item.tryReclaim({}) else {
-					return nil
-				}
-				return state.items.removeIfCurrent(item, nodeId: item.nodeId)
+				// FSKit requires that no reply hands the item out while it decides, which the lock ensures
+				state.items.reclaim(item, nodeId: item.nodeId, letGo: item.tryReclaim({}))
 			}
 			guard let lookups else {
 				return
@@ -715,11 +712,11 @@ extension BridgeVolume: FSVolume.DataCacheHandler {
 		}
 	}
 
-	/// Serves an open or an upgrade, which grants the kernel a cache of an item. The grant is replied under the state lock, in the section that finds the item current, which only the reply-handler form allows. A revoke that section finds due becomes the caller's, and so does another revoke of a revoked item that nothing holds open. It runs that revoke outside the lock and refuses with `ESTALE`, as it does while a revoke of the item runs, or once one ran and the item is held open.
+	/// Serves an open or an upgrade, which grants the kernel a cache of an item. The grant is replied under the state lock, in the section that finds the item current, which only the reply-handler form allows. Any other admission by `HandedOutItems` is refused with `ESTALE`, after the revoke has run outside the lock if the admission asks for one.
 	///
 	/// - Parameters:
 	///   - prepare: Runs at once: checks the caller and returns the item, since the handler's arguments cannot go to the task that serves it.
-	///   - send: Sends what the grant needs, and runs only for an item that is current. If the item is no longer current once it returned, the server's channel it may have opened is closed, unless an overlapping open was granted.
+	///   - send: Sends what the grant needs, and runs only for an item that is current. If the item is no longer current once it returned, the server's channel it may have opened is closed, unless an overlapping open of the same item was granted.
 	private func serveGrant<Result>(_ reply: @escaping @Sendable (Result?, (any Error)?) -> Void, prepare: () throws -> BridgeItem, send: (@Sendable (BridgeItem) async throws -> Void)? = nil, granted: @escaping @Sendable () -> Result) {
 		let ticket = begin()
 		let item: BridgeItem
